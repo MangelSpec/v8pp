@@ -494,7 +494,9 @@ struct to_primitive_invoker
 			}
 			else
 			{
-				decltype(auto) result = std::invoke(invoker.func, std::as_const(*self), std::string_view(hint));
+				// A callable can return a reference to the hint view itself.
+				std::string_view hint_view(hint);
+				decltype(auto) result = std::invoke(invoker.func, std::as_const(*self), std::move(hint_view));
 				if (!try_catch.HasCaught())
 				{
 					external_data::result_scope conversion(callback_data);

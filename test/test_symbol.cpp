@@ -159,6 +159,21 @@ void test_symbol()
 			"hello");
 	}
 
+	{
+		v8pp::context context;
+		auto* isolate = context.isolate();
+		v8::HandleScope scope(isolate);
+		v8pp::class_<Widget> binding(isolate);
+		binding.ctor<>().to_primitive(
+			[](Widget const&, std::string_view const& hint) -> std::string_view const&
+			{
+				// Return a reference to the hint object itself to exercise its lifetime.
+				return hint; // NOLINT(bugprone-return-const-ref-from-parameter)
+			});
+		context.class_("Hint", binding);
+		check_eq("to_primitive keeps the returned hint alive", run_script<std::string>(context, "String(new Hint())"), "string");
+	}
+
 	// Test iterable with int vector (member begin/end)
 	{
 		auto context = make_test_context();
