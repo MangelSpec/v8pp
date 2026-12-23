@@ -1,11 +1,11 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
-#include <v8.h>
+#include "v8pp/v8_compat.hpp"
 
 #include "v8pp/config.hpp"
-#include "v8pp/utility.hpp"
 
 namespace v8pp {
 
@@ -20,8 +20,7 @@ v8::Local<v8::Value> json_parse(v8::Isolate* isolate, std::string_view str);
 
 /// Convert wrapped C++ object to JavaScript object with properties
 /// and optionally functions set from the C++ object
-v8::Local<v8::Object> json_object(v8::Isolate* isolate, v8::Local<v8::Object> object,
-	bool with_functions = false);
+v8::Local<v8::Object> json_object(v8::Isolate* isolate, v8::Local<v8::Object> object, bool with_functions = false);
 
 } // namespace v8pp
 

@@ -63,17 +63,17 @@ void test_function_traits()
 
 	struct X
 	{
-		float f() const { return 0; }
+		float f() const noexcept { return 0; }
 		void g(int) {}
 		int h(float, char) volatile { return 0; }
 		char i(float) const volatile { return 0; }
 		void operator()(int, char&) const volatile {}
 
-		float w;
+		float w{};
 		const int x = 1;
-		volatile char y;
+		volatile char y{};
 		const volatile bool z = true;
-		mutable volatile short zz;
+		mutable volatile short zz{};
 	};
 
 	test_ret<float>(&X::f);
@@ -110,6 +110,7 @@ void test_function_traits()
 	{
 	};
 
+	static_assert(std::same_as<v8pp::detail::function_traits<decltype(&X::f)>::pointer_type<Y>, float (Y::*)() const noexcept>);
 	test_ret_derived<float, Y>(&Y::f);
 	test_args_derived<std::tuple<Y const&>, Y>(&Y::f);
 
@@ -275,8 +276,7 @@ void test_utility()
 		missing_exception_rejected = true;
 	}
 	check("exception assertions reject non-throwing functions", missing_exception_rejected);
-	check_ex<std::runtime_error>("actual exception", []
-		{ throw std::runtime_error("expected"); });
+	check_ex<std::runtime_error>("actual exception", [] { throw std::runtime_error("expected"); });
 	test_type_traits();
 	test_function_traits();
 	test_tuple_tail();

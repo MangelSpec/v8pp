@@ -5,7 +5,12 @@
 
 #include "test.hpp"
 
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <system_error>
 #include <type_traits>
+#include <utility>
 
 #if V8PP_ENABLE_MANAGED_WRAPPERS
 #include <cppgc/allocation.h>
@@ -24,10 +29,7 @@ namespace {
 class counting_allocator : public v8::ArrayBuffer::Allocator
 {
 public:
-	explicit counting_allocator(int& destroyed)
-		: destroyed_(destroyed)
-	{
-	}
+	explicit counting_allocator(int& destroyed) : destroyed_(destroyed) {}
 
 	~counting_allocator() override { ++destroyed_; }
 
@@ -62,8 +64,8 @@ void test_managed_isolate_ownership()
 		v8pp::context first(first_isolate.get(), nullptr, true, true);
 		v8pp::context auxiliary(first_isolate.get(), nullptr, false, false);
 		check("borrowed contexts share the opted-in isolate and heap",
-			first.has_managed_wrappers(first.isolate()) && auxiliary.has_managed_wrappers(auxiliary.isolate())
-			&& auxiliary.isolate()->GetCppHeap() == first_heap);
+			first.has_managed_wrappers(first.isolate()) && auxiliary.has_managed_wrappers(auxiliary.isolate()) &&
+				auxiliary.isolate()->GetCppHeap() == first_heap);
 		check_eq("managed isolate uses the supplied allocator", first.isolate()->GetArrayBufferAllocator(),
 			static_cast<v8::ArrayBuffer::Allocator*>(allocator.get()));
 		check_eq("managed isolate allocates array buffers", run_script<int>(first, "new ArrayBuffer(4096).byteLength"), 4096);
@@ -97,8 +99,7 @@ void test_managed_isolate_ownership()
 		foreign_isolate->AttachCppHeap(foreign_heap.get());
 		{
 			v8pp::context foreign(foreign_isolate);
-			check("external isolate with a foreign heap uses portable bindings",
-				!foreign.has_managed_wrappers(foreign.isolate()));
+			check("external isolate with a foreign heap uses portable bindings", !foreign.has_managed_wrappers(foreign.isolate()));
 			check_eq("portable context with a foreign heap can run scripts", run_script<int>(foreign, "6 * 7"), 42);
 		}
 		foreign_isolate->DetachCppHeap();
@@ -112,6 +113,45 @@ void test_managed_isolate_ownership()
 
 void test_context()
 {
+	{
+		auto context = make_test_context();
+		v8::HandleScope scope(context.isolate());
+		auto const error = context.run_script(R"(
+			const error = new Error("setter failed");
+			Object.defineProperty(globalThis, "blocked", { set() { throw error; } });
+			error
+		)");
+		v8::TryCatch caught(context.isolate());
+		context.value("blocked", v8::True(context.isolate()));
+		check("binding a global preserves a throwing setter's exception", caught.HasCaught() && caught.Exception()->StrictEquals(error));
+	}
+
+	{
+		auto context = make_test_context();
+		std::filesystem::path const filename(u8"v8pp-\u97F3\u697D-\U0001F3B5.js");
+		std::ofstream script(filename, std::ios::noreplace);
+		check("create a script with a Unicode filename", script.is_open());
+		struct remove_script
+		{
+			std::filesystem::path const& filename;
+			explicit remove_script(std::filesystem::path const& path) : filename(path) {}
+			remove_script(remove_script const&) = delete;
+			remove_script& operator=(remove_script const&) = delete;
+			~remove_script()
+			{
+				std::error_code error;
+				std::filesystem::remove(filename, error);
+			}
+		} cleanup{ filename };
+		script << "6 * 7";
+		script.close();
+		check("write a script with a Unicode filename", script.good());
+		check_eq("run opens the UTF-8 filename supplied by JavaScript",
+			run_script<int>(context, R"(run("v8pp-\u97F3\u697D-\u{1F3B5}.js"))"), 42);
+		check("run rejects a filename containing NUL before opening its prefix",
+			run_script<bool>(context, R"(try { run("v8pp-\u97F3\u697D-\u{1F3B5}.js\0extra"); false; } catch (e) { true; })"));
+	}
+
 	{
 		v8pp::context context;
 		check("default context stays portable", !context.has_managed_wrappers(context.isolate()));
@@ -164,8 +204,7 @@ void test_context()
 	}
 
 	{
-		// Move constuctor allows to set up context inside function
-		// also it allows to move class with v8pp::context as a member value
+		// A factory may return a context without entering it.
 		auto setup_context = []()
 		{
 			v8pp::context::options options;
@@ -183,6 +222,7 @@ void test_context()
 		}
 
 		v8pp::context context = std::move(context0);
+		// NOLINTNEXTLINE(bugprone-use-after-move) Verify the documented empty state.
 		check("moved from context", context0.isolate() == nullptr && context0.impl().IsEmpty());
 		check("moved isolate", context.isolate() != nullptr);
 
@@ -204,8 +244,12 @@ void test_context()
 		auto original = make_test_context();
 		v8pp::context moved(std::move(original));
 		v8::HandleScope scope(moved.isolate());
-		check("require after move uses the live context", run_script<bool>(moved, "try { require('v8pp-missing-move-module'); false; } catch(e) { e.message.includes('could not load shared library'); }"));
-		check("run after move uses the live context", run_script<bool>(moved, "try { run('v8pp-missing-move-file.js'); false; } catch(e) { e.message.includes('could not locate file'); }"));
+		check("require after move uses the live context",
+			run_script<bool>(moved,
+				"try { require('v8pp-missing-move-module'); false; } catch(e) { e.message.includes('could not load shared library'); }"));
+		check("run after move uses the live context",
+			run_script<bool>(
+				moved, "try { run('v8pp-missing-move-file.js'); false; } catch(e) { e.message.includes('could not locate file'); }"));
 	}
 
 	{
@@ -213,8 +257,12 @@ void test_context()
 		v8pp::context moved(original.isolate(), nullptr, false, false);
 		moved = std::move(original);
 		v8::HandleScope scope(moved.isolate());
-		check("require after move assignment", run_script<bool>(moved, "try { require('v8pp-missing-move-module'); false; } catch(e) { e.message.includes('could not load shared library'); }"));
-		check("run after move assignment", run_script<bool>(moved, "try { run('v8pp-missing-move-file.js'); false; } catch(e) { e.message.includes('could not locate file'); }"));
+		check("require after move assignment",
+			run_script<bool>(moved,
+				"try { require('v8pp-missing-move-module'); false; } catch(e) { e.message.includes('could not load shared library'); }"));
+		check("run after move assignment",
+			run_script<bool>(
+				moved, "try { run('v8pp-missing-move-file.js'); false; } catch(e) { e.message.includes('could not locate file'); }"));
 	}
 
 	{
@@ -236,8 +284,8 @@ void test_context()
 				{
 					v8pp::context second(isolate, nullptr, false, false);
 				}
-				check_eq("destroying borrowed context preserves another context's bindings",
-					run_script<int>(first, "new Item().value"), 42);
+				check_eq(
+					"destroying borrowed context preserves another context's bindings", run_script<int>(first, "new Item().value"), 42);
 			}
 			{
 				v8pp::context replacement(isolate, nullptr, false, false);
@@ -245,8 +293,7 @@ void test_context()
 				v8pp::class_<Item> binding(isolate);
 				binding.ctor<>().var("value", &Item::value);
 				replacement.class_("Item", binding);
-				check_eq("last borrowed context releases bindings for rebinding",
-					run_script<int>(replacement, "new Item().value"), 42);
+				check_eq("last borrowed context releases bindings for rebinding", run_script<int>(replacement, "new Item().value"), 42);
 			}
 		}
 		isolate->Dispose();
@@ -257,8 +304,7 @@ void test_context()
 		{
 			v8pp::module m(isolate);
 			m.const_("value", 40);
-			m.function("func", []()
-				{ return 2; });
+			m.function("func", []() { return 2; });
 			return m.impl();
 		};
 
@@ -281,7 +327,7 @@ void test_context()
 		isolate->Dispose();
 	}
 
-	// Crash safety: require() after context destruction should throw, not crash
+	// Saved functions must stay retired even if the isolate gets a new registry.
 	{
 		auto allocator = std::unique_ptr<v8::ArrayBuffer::Allocator>(v8::ArrayBuffer::Allocator::NewDefaultAllocator());
 		v8::Isolate* isolate = v8pp::context::create_isolate(allocator.get());
@@ -300,16 +346,13 @@ void test_context()
 
 				// Capture the require function
 				v8::Local<v8::Value> require_val;
-				check("get require",
-					ctx.global()->Get(isolate->GetCurrentContext(),
-									v8pp::to_v8(isolate, "require"))
-						.ToLocal(&require_val));
+				check(
+					"get require", ctx.global()->Get(isolate->GetCurrentContext(), v8pp::to_v8(isolate, "require")).ToLocal(&require_val));
 				check("require is function", require_val->IsFunction());
 				require_fn.Reset(isolate, require_val.As<v8::Function>());
 			}
 			// ctx is destroyed here, but isolate is still alive
 
-			// Call require() from the saved context — should get an error, not crash
 			{
 				v8::HandleScope scope(isolate);
 				v8::Local<v8::Context> local_ctx = saved_ctx.Get(isolate);
@@ -320,8 +363,18 @@ void test_context()
 				v8::Local<v8::Function> fn = require_fn.Get(isolate);
 				auto result = fn->Call(local_ctx, local_ctx->Global(), 1, args);
 
-				check("require after destroy caught exception",
-					try_catch.HasCaught() || result.IsEmpty());
+				check("require rejects a destroyed context",
+					result.IsEmpty() && try_catch.HasCaught() &&
+						v8pp::from_v8<std::string>(isolate, try_catch.Exception()).contains("require() called on destroyed context"));
+			}
+			{
+				v8pp::context replacement(isolate, nullptr, true, false);
+				v8::Context::Scope context_scope(replacement.impl());
+				replacement.value("savedRequire", require_fn.Get(isolate));
+				check("a replacement context cannot revive a previous loader", run_script<bool>(replacement, R"(
+					try { savedRequire("nonexistent"); false; }
+					catch (e) { e.message === "require() called on destroyed context"; }
+				)"));
 			}
 
 			saved_ctx.Reset();

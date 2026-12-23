@@ -6,12 +6,15 @@
 
 namespace {
 
-int ctor_types = 0;
-int ctor_count = 0;
-int dtor_count = 0;
-
 struct X
 {
+	inline static int ctor_types = 0;
+	inline static int ctor_count = 0;
+	inline static int dtor_count = 0;
+
+	X(X const&) = delete;
+	X& operator=(X const&) = delete;
+
 	X()
 	{
 		++ctor_count;
@@ -36,10 +39,7 @@ struct X
 		ctor_types |= 0x08;
 	}
 
-	~X()
-	{
-		++dtor_count;
-	}
+	~X() { ++dtor_count; }
 };
 
 class Y
@@ -49,8 +49,10 @@ public:
 	static void done(Y* y) { delete y; }
 
 private:
-	Y() {}
-	~Y() {}
+	Y() = default;
+	Y(Y const&) = delete;
+	Y& operator=(Y const&) = delete;
+	~Y() = default;
 };
 
 struct Y_raw_ptr_traits : v8pp::raw_ptr_traits
@@ -58,7 +60,7 @@ struct Y_raw_ptr_traits : v8pp::raw_ptr_traits
 	template<typename T>
 	static Y* create(int arg)
 	{
-		++ctor_count;
+		++X::ctor_count;
 		return Y::make(arg);
 	}
 
@@ -66,7 +68,7 @@ struct Y_raw_ptr_traits : v8pp::raw_ptr_traits
 	static void destroy(Y* object)
 	{
 		Y::done(object);
-		++dtor_count;
+		++X::dtor_count;
 	}
 };
 
@@ -75,7 +77,7 @@ struct Y_shared_ptr_traits : v8pp::shared_ptr_traits
 	template<typename T>
 	static std::shared_ptr<Y> create(int arg)
 	{
-		++ctor_count;
+		++X::ctor_count;
 		return std::shared_ptr<Y>(Y::make(arg), Y::done);
 	}
 
@@ -83,7 +85,7 @@ struct Y_shared_ptr_traits : v8pp::shared_ptr_traits
 	static void destroy(std::shared_ptr<Y> const&)
 	{
 		// std::shared_ptr deleter will work
-		++dtor_count;
+		++X::dtor_count;
 	}
 
 	template<typename T>
@@ -102,7 +104,7 @@ void test_create_destroy_(Args&&... args)
 
 void test_create_destroy(v8::FunctionCallbackInfo<v8::Value> const& args)
 {
-	ctor_types = ctor_count = dtor_count = 0;
+	X::ctor_types = X::ctor_count = X::dtor_count = 0;
 
 	test_create_destroy_<X, v8pp::raw_ptr_traits>();
 	test_create_destroy_<X, v8pp::raw_ptr_traits>(1);
@@ -177,7 +179,7 @@ void test_ptr_traits()
 
 	v8::Local<v8::Function> fun = v8::Function::New(isolate->GetCurrentContext(), test_create_destroy).ToLocalChecked();
 	v8pp::call_v8(isolate, fun, fun);
-	check_eq("all ctors called", ctor_types, 0x0F);
-	check_eq("ctor count", ctor_count, 6);
-	check_eq("dtor count", dtor_count, 6);
+	check_eq("all ctors called", X::ctor_types, 0x0F);
+	check_eq("ctor count", X::ctor_count, 6);
+	check_eq("dtor count", X::dtor_count, 6);
 }

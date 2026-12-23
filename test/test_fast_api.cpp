@@ -14,7 +14,7 @@ static double fast_mul(double a, double b)
 {
 	return a * b;
 }
-static bool fast_negate(bool x)
+static bool fast_negate(bool x) noexcept
 {
 	return !x;
 }
@@ -24,13 +24,13 @@ static uint32_t fast_square(uint32_t x)
 }
 
 // Non-compatible functions (should silently fall back to slow-only)
-static std::string slow_greet(std::string name)
+static std::string slow_greet(std::string const& name)
 {
 	return "hello " + name;
 }
-static int isolate_func(v8::Isolate*, int x)
+static int isolate_func(v8::Isolate* isolate, int x)
 {
-	return x;
+	return isolate == v8::Isolate::GetCurrent() ? x : -1;
 }
 
 // Compile-time compatibility checks
@@ -63,29 +63,38 @@ void test_fast_api()
 	v8::Isolate* isolate = context.isolate();
 	v8::HandleScope scope(isolate);
 
-	// --- Free function: int32_t + int32_t ---
+	// Free function: int32_t + int32_t
 	context.function("fast_add", v8pp::fast_fn<&fast_add>);
 	check_eq("fast_api: add ints", run_script<int>(context, "fast_add(10, 20)"), 30);
 	check_eq("fast_api: add negative", run_script<int>(context, "fast_add(-5, 3)"), -2);
 
-	// --- Free function: double * double ---
+	// Free function: double * double
 	context.function("fast_mul", v8pp::fast_fn<&fast_mul>);
 	check_eq("fast_api: mul doubles", run_script<double>(context, "fast_mul(1.5, 3.0)"), 4.5);
 
-	// --- Bool return ---
+	// Bool return
 	context.function("fast_negate", v8pp::fast_fn<&fast_negate>);
 	check_eq("fast_api: negate true", run_script<bool>(context, "fast_negate(true)"), false);
 	check_eq("fast_api: negate false", run_script<bool>(context, "fast_negate(false)"), true);
 
-	// --- uint32_t ---
+	// uint32_t
 	context.function("fast_square", v8pp::fast_fn<&fast_square>);
 	check_eq("fast_api: square", run_script<int>(context, "fast_square(7)"), 49);
+	context.function("unsignedIdentity", [](uint32_t value) { return value; });
+	check("primitive callback results preserve the full numeric range", run_script<bool>(context, R"(
+		fast_add(-2147483648, 0) === -2147483648 &&
+		fast_add(2147483647, 0) === 2147483647 &&
+		unsignedIdentity(4294967295) === 4294967295 &&
+		Object.is(fast_mul(-0, 1), -0) && Number.isNaN(fast_mul(NaN, 1))
+	)"));
 
-	// --- Non-compatible function silently falls back to slow ---
+	// Non-compatible function silently falls back to slow
 	context.function("slow_greet", v8pp::fast_fn<&slow_greet>);
 	check_eq("fast_api: slow fallback", run_script<std::string>(context, "slow_greet('world')"), "hello world");
+	context.function("withIsolate", v8pp::fast_fn<&isolate_func>);
+	check_eq("fast-tagged fallback receives the active isolate", run_script<int>(context, "withIsolate(42)"), 42);
 
-	// --- Module function with fast API ---
+	// Module function with fast API
 	{
 		v8pp::module m(isolate);
 		m.function("compute", v8pp::fast_fn<&fast_add>);
@@ -94,7 +103,7 @@ void test_fast_api()
 		check_eq("fast_api: module func", run_script<int>(context, "fast_mod.compute(3, 4)"), 7);
 	}
 
-	// --- Class member function with fast API ---
+	// Class member function with fast API
 	{
 		struct Vec
 		{
@@ -105,8 +114,7 @@ void test_fast_api()
 		};
 
 		v8pp::class_<Vec> vec_class(isolate);
-		vec_class
-			.ctor<>()
+		vec_class.ctor<>()
 			.var("x", &Vec::x)
 			.var("y", &Vec::y)
 			.function("sum", v8pp::fast_fn<&Vec::sum>)
@@ -117,25 +125,22 @@ void test_fast_api()
 		check_eq("fast_api: member dot", run_script<int>(context, "v.dot(2, 3)"), 18);
 	}
 
-	// --- Lambda as fast_fn is not supported (lambdas can't be NTTPs) ---
-	// This is by design: fast_fn requires a function pointer known at compile time.
-	// Use regular .function() for lambdas.
-
-	// --- Class property with fast API getter (read-only) ---
+	// Class property with fast API getter (read-only)
 	{
 		struct Point
 		{
 			int32_t x = 0;
 			int32_t y = 0;
-			int32_t get_x() const { return x; }
+			int32_t get_x() const noexcept { return x; }
 			int32_t get_y() const { return y; }
-			void set_x(int32_t v) { x = v; }
+			void set_x(int32_t v) noexcept { x = v; }
 			void set_y(int32_t v) { y = v; }
 		};
 
+		static_assert(v8pp::fast_function<&Point::get_x>::compatible);
+		static_assert(v8pp::fast_function<&Point::set_x>::compatible);
 		v8pp::class_<Point> point_class(isolate);
-		point_class
-			.ctor<>()
+		point_class.ctor<>()
 			.var("x", &Point::x)
 			.var("y", &Point::y)
 			.property("fast_x", v8pp::fast_fn<&Point::get_x>)
@@ -143,22 +148,18 @@ void test_fast_api()
 		context.class_("Point", point_class);
 
 		// Read-only fast property
-		check_eq("fast_api: class read-only property",
-			run_script<int>(context, "var p = new Point(); p.x = 42; p.fast_x"), 42);
+		check_eq("fast_api: class read-only property", run_script<int>(context, "var p = new Point(); p.x = 42; p.fast_x"), 42);
 
 		// Read-only should not be writable
-		check_eq("fast_api: class read-only property is readonly",
-			run_script<int>(context, "p.fast_x = 999; p.fast_x"), 42);
+		check_eq("fast_api: class read-only property is readonly", run_script<int>(context, "p.fast_x = 999; p.fast_x"), 42);
 
 		// Read-write fast property
-		check_eq("fast_api: class read-write property get",
-			run_script<int>(context, "p = new Point(); p.x = 10; p.fast_xy"), 10);
+		check_eq("fast_api: class read-write property get", run_script<int>(context, "p = new Point(); p.x = 10; p.fast_xy"), 10);
 
-		check_eq("fast_api: class read-write property set",
-			run_script<int>(context, "p.fast_xy = 77; p.x"), 77);
+		check_eq("fast_api: class read-write property set", run_script<int>(context, "p.fast_xy = 77; p.x"), 77);
 	}
 
-	// --- Class property with fast getter + slow setter ---
+	// Class property with fast getter + slow setter
 	{
 		struct Gauge
 		{
@@ -168,19 +169,15 @@ void test_fast_api()
 		};
 
 		v8pp::class_<Gauge> gauge_class(isolate);
-		gauge_class
-			.ctor<>()
-			.property("mixed", v8pp::fast_fn<&Gauge::get_val>, &Gauge::set_val);
+		gauge_class.ctor<>().property("mixed", v8pp::fast_fn<&Gauge::get_val>, &Gauge::set_val);
 		context.class_("Gauge", gauge_class);
 
-		check_eq("fast_api: mixed property get",
-			run_script<int>(context, "var g = new Gauge(); g.mixed"), 0);
+		check_eq("fast_api: mixed property get", run_script<int>(context, "var g = new Gauge(); g.mixed"), 0);
 
-		check_eq("fast_api: mixed property set+get",
-			run_script<int>(context, "g.mixed = 42; g.mixed"), 42);
+		check_eq("fast_api: mixed property set+get", run_script<int>(context, "g.mixed = 42; g.mixed"), 42);
 	}
 
-	// --- Module property with fast API ---
+	// Module property with fast API
 	{
 		static int32_t mod_value = 0;
 
@@ -198,20 +195,18 @@ void test_fast_api()
 
 		// Read-write module property
 		mod_value = 0;
-		check_eq("fast_api: module read-write property set+get",
-			run_script<int>(context, "fmod.fast_val = 55; fmod.fast_val"), 55);
+		check_eq("fast_api: module read-write property set+get", run_script<int>(context, "fmod.fast_val = 55; fmod.fast_val"), 55);
 		check_eq("fast_api: module property updated C++ side", mod_value, 55);
 
 		// Read-only module property
-		check_eq("fast_api: module read-only property",
-			run_script<int>(context, "fmod.fast_const"), 123);
+		check_eq("fast_api: module read-only property", run_script<int>(context, "fmod.fast_const"), 123);
 
 		// Read-only should not be writable
-		check_eq("fast_api: module read-only property is readonly",
-			run_script<int>(context, "fmod.fast_const = 999; fmod.fast_const"), 123);
+		check_eq(
+			"fast_api: module read-only property is readonly", run_script<int>(context, "fmod.fast_const = 999; fmod.fast_const"), 123);
 	}
 
-	// --- Module property with fast getter + slow setter ---
+	// Module property with fast getter + slow setter
 	{
 		static int32_t mixed_val = 0;
 
@@ -226,8 +221,7 @@ void test_fast_api()
 		context.module("mmod", m);
 
 		mixed_val = 0;
-		check_eq("fast_api: module mixed property set+get",
-			run_script<int>(context, "mmod.mixed = 33; mmod.mixed"), 33);
+		check_eq("fast_api: module mixed property set+get", run_script<int>(context, "mmod.mixed = 33; mmod.mixed"), 33);
 		check_eq("fast_api: module mixed property updated C++ side", mixed_val, 33);
 	}
 
@@ -239,12 +233,19 @@ void test_fast_api()
 	{
 		int32_t value = 3;
 		int32_t read() const { return value; }
-		int32_t add(int32_t delta) { value += delta; return value; }
+		int32_t add(int32_t delta)
+		{
+			value += delta;
+			return value;
+		}
 	};
-	struct BothBases : FirstBase, SecondBase {};
+	struct BothBases
+		: FirstBase
+		, SecondBase
+	{
+	};
 	BothBases probe;
-	check("secondary base requires address adjustment",
-		static_cast<void*>(&probe) != static_cast<void*>(static_cast<SecondBase*>(&probe)));
+	check("secondary base requires address adjustment", static_cast<void*>(&probe) != static_cast<void*>(static_cast<SecondBase*>(&probe)));
 
 	v8pp::class_<SecondBase> second(isolate);
 	second.function("read", v8pp::fast_fn<&SecondBase::read>)
@@ -256,7 +257,8 @@ void test_fast_api()
 	check_eq("fast-tagged operations address the secondary base", run_script<int>(context, R"(
 		var receiver = new BothBases();
 		receiver.add(8) + receiver.read() + receiver.fastValue
-	)"), 33);
+	)"),
+		33);
 	run_script<int>(context, "for (let i = 0; i < 10000; ++i) receiver.add(0); receiver.read()");
 #if V8PP_ENABLE_DISPATCH_DIAGNOSTICS
 	v8pp::detail::reset_dispatch_counts();
@@ -265,14 +267,14 @@ void test_fast_api()
 		var total = 0;
 		for (let i = 0; i < 10000; ++i) total += receiver.add(0) + receiver.read() + receiver.fastValue;
 		total
-	)"), 330000);
+	)"),
+		330000);
 #if V8PP_ENABLE_DISPATCH_DIAGNOSTICS
 	auto counts = v8pp::detail::read_dispatch_counts();
 	check_eq("fast-tagged members used checked dispatch", counts.checked_member_entries, 30000u);
 	check_eq("no unchecked optimized dispatch ran", counts.optimized_member_entries, 0u);
 #endif
-	check_eq("fast-tagged module alias works before reset",
-		run_script<int>(context, "var savedFast = fast_add; savedFast(2, 4)"), 6);
+	check_eq("fast-tagged module alias works before reset", run_script<int>(context, "var savedFast = fast_add; savedFast(2, 4)"), 6);
 	v8pp::cleanup(isolate);
 	check("fast-tagged function alias is revoked", run_script<bool>(context, R"(
 		try { savedFast(2, 4); false; } catch (e) { e.message.includes("retired"); }

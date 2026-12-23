@@ -1,21 +1,24 @@
-#include <iosfwd>
+#pragma once
 
-#include <string>
+#include <array>
+#include <cstdint>
+#include <deque>
+#include <forward_list>
+#include <list>
+#include <map>
+#include <optional>
+#include <ostream>
+#include <set>
 #include <sstream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <tuple>
-
-// containers
-#include <array>
-#include <vector>
-#include <deque>
-#include <list>
-#include <forward_list>
-#include <set>
-#include <map>
-#include <unordered_set>
+#include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "v8pp/context.hpp"
 #include "v8pp/convert.hpp"
@@ -158,7 +161,7 @@ template<typename Enum>
 requires std::is_enum_v<Enum>
 std::ostream& operator<<(std::ostream& os, Enum value)
 {
-	return os << static_cast<typename std::underlying_type_t<Enum>>(value);
+	return os << std::to_underlying(value);
 }
 
 template<typename T>
@@ -170,12 +173,15 @@ std::ostream& operator<<(std::ostream& os, std::optional<T> const& optional)
 template<typename... Ts>
 std::ostream& operator<<(std::ostream& os, std::tuple<Ts...> const& tuple)
 {
-	std::apply([&os](auto&&... elems) mutable
+	std::apply(
+		[&os](auto&&... elems) mutable
 		{
-		bool first = true;
-		os << '(';
-		((os << (first ? (first = false, "") : ", ") << elems), ...);
-		os << ')'; }, tuple);
+			bool first = true;
+			os << '(';
+			((os << (first ? (first = false, "") : ", ") << elems), ...);
+			os << ')';
+		},
+		tuple);
 	return os;
 }
 
@@ -186,7 +192,10 @@ std::ostream& print_sequence(std::ostream& os, Sequence const& sequence, char co
 	bool first = true;
 	for (auto const& item : sequence)
 	{
-		if (!first) os << ", ";
+		if (!first)
+		{
+			os << ", ";
+		}
 		os << item;
 		first = false;
 	}
@@ -205,7 +214,7 @@ inline void check(std::string_view msg, bool condition)
 }
 
 template<typename T, typename U>
-void check_eq(std::string_view msg, T actual, U expected)
+void check_eq(std::string_view msg, T const& actual, U const& expected)
 {
 	if (actual != expected)
 	{
@@ -241,9 +250,8 @@ T run_script(v8pp::context& context, std::string_view source)
 	v8::Local<v8::Value> result = context.run_script(source);
 	if (try_catch.HasCaught())
 	{
-		std::string const msg = v8pp::from_v8<std::string>(isolate,
-			try_catch.Exception()->ToString(isolate->GetCurrentContext()).ToLocalChecked());
-		throw std::runtime_error(msg);
+		auto const message = v8pp::try_from_v8<std::string>(isolate, try_catch.Exception());
+		throw std::runtime_error(message ? message->c_str() : "JavaScript exception");
 	}
 	return v8pp::from_v8<T>(isolate, result);
 }

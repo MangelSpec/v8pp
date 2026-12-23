@@ -7,7 +7,7 @@
 
 namespace v8pp {
 
-#ifdef WIN32
+#ifdef _WIN32
 std::wstring utf8_to_wide(std::string_view utf8);
 std::string wide_to_utf8(std::wstring_view wide);
 #endif

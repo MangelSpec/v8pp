@@ -4,7 +4,7 @@
 
 namespace {
 
-void test(v8pp::context& context, std::string type, v8pp::exception_ctor ctor, v8::Local<v8::Value> opts = {})
+void test(v8pp::context& context, std::string const& type, v8pp::exception_ctor ctor, v8::Local<v8::Value> opts = {})
 {
 	v8::Isolate* isolate = context.isolate();
 

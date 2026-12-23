@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.20)
+
+# The file plugin writes and renames files relative to the process directory.
+file(REAL_PATH "${CMAKE_CURRENT_BINARY_DIR}" root)
+string(RANDOM LENGTH 16 id)
+set(work "${root}/v8pp-js-${id}")
+if(EXISTS "${work}" OR IS_SYMLINK "${work}")
+	message(FATAL_ERROR "Test directory already exists at ${work}")
+endif()
+file(MAKE_DIRECTORY "${work}")
+file(GLOB scripts "${CMAKE_CURRENT_LIST_DIR}/*.js")
+execute_process(COMMAND "${RUNNER}" --lib-path "${PLUGIN_DIR}" ${scripts}
+	WORKING_DIRECTORY "${work}" RESULT_VARIABLE result)
+file(REAL_PATH "${work}" actual)
+if(NOT actual STREQUAL work)
+	message(FATAL_ERROR "Unexpected test directory at ${actual}")
+endif()
+file(REMOVE_RECURSE "${work}")
+if(NOT result STREQUAL "0")
+	message(FATAL_ERROR "Plugin scripts failed with ${result}")
+endif()

@@ -1,8 +1,10 @@
 #pragma once
 
-#include <v8.h>
+#include <array>
+#include <utility>
 
 #include "v8pp/convert.hpp"
+#include "v8pp/v8_compat.hpp"
 
 namespace v8pp {
 
@@ -12,20 +14,18 @@ namespace v8pp {
 /// @param recv V8 object used as `this` in the function
 /// @param args...  C++ arguments to convert to JS arguments using to_v8
 template<typename... Args>
-v8::Local<v8::Value> call_v8(v8::Isolate* isolate, v8::Local<v8::Function> func,
-	v8::Local<v8::Value> recv, Args&&... args)
+v8::Local<v8::Value> call_v8(v8::Isolate* isolate, v8::Local<v8::Function> func, v8::Local<v8::Value> recv, Args&&... args)
 {
 	v8::EscapableHandleScope scope(isolate);
 
-	int const arg_count = sizeof...(Args);
-	// +1 to allocate array for arg_count == 0
-	v8::Local<v8::Value> v8_args[arg_count + 1] = {
-		to_v8(isolate, std::forward<Args>(args))...
-	};
+	std::array<v8::Local<v8::Value>, sizeof...(Args)> v8_args{ detail::checked_local<v8::Value>(
+		to_v8(isolate, std::forward<Args>(args)))... };
 
 	v8::Local<v8::Value> result;
-	bool const is_empty_result = func->Call(isolate->GetCurrentContext(), recv, arg_count, v8_args).ToLocal(&result);
-	(void)is_empty_result;
+	if (!func->Call(isolate->GetCurrentContext(), recv, static_cast<int>(v8_args.size()), v8_args.data()).ToLocal(&result))
+	{
+		return {};
+	}
 
 	return scope.Escape(result);
 }

@@ -7,21 +7,9 @@
 
 #include <type_traits>
 
-static std::string var;
-
 static int fun(int x)
 {
 	return x + 1;
-}
-
-static int x = 1;
-static int get_x()
-{
-	return x + 1;
-}
-static void set_x(int v)
-{
-	x = v - 1;
 }
 
 static_assert(std::is_move_constructible_v<v8pp::module>);
@@ -31,22 +19,30 @@ static_assert(!std::is_copy_constructible_v<v8pp::module>);
 
 void test_module()
 {
+	std::string var;
+	int x = 1;
+	auto const get_x = [&x]
+	{
+		return x + 1;
+	};
+	auto const set_x = [&x](int v)
+	{
+		x = v - 1;
+	};
 	auto context = make_test_context();
 
 	v8::HandleScope scope(context.isolate());
 
 	v8pp::module module(context.isolate());
 	v8pp::module consts(context.isolate());
+	v8::Local<v8::Value> empty;
+	check_ex<std::invalid_argument>("empty global value", [&] { context.value("empty", empty); });
+	check_ex<std::invalid_argument>("empty module value", [&] { module.value("empty", empty); });
+	check_ex<std::runtime_error>("empty module constant", [&] { consts.const_("empty", empty); });
 
-	consts
-		.const_("bool", true)
-		.const_("char", 'Z')
-		.const_("int", 100)
-		.const_("str", "str")
-		.const_("num", 99.9);
+	consts.const_("bool", true).const_("char", 'Z').const_("int", 100).const_("str", "str").const_("num", 99.9);
 
-	module
-		.submodule("consts", consts)
+	module.submodule("consts", consts)
 		.var("var", var)
 		.function("fun", &fun)
 		.value("empty", v8::Null(context.isolate()))
@@ -55,32 +51,31 @@ void test_module()
 
 	context.module("module", module);
 
-	check_eq("module.consts.bool",
-		run_script<bool>(context, "module.consts.bool"), true);
-	check_eq("module.consts.char",
-		run_script<char>(context, "module.consts.char"), 'Z');
-	check_eq("module.consts.int",
-		run_script<char>(context, "module.consts.int"), 100);
-	check_eq("module.consts.str",
-		run_script<std::string>(context, "module.consts.str"), "str");
+	check_eq("module.consts.bool", run_script<bool>(context, "module.consts.bool"), true);
+	check_eq("module.consts.char", run_script<char>(context, "module.consts.char"), 'Z');
+	check_eq("module.consts.int", run_script<char>(context, "module.consts.int"), 100);
+	check_eq("module.consts.str", run_script<std::string>(context, "module.consts.str"), "str");
 
 	check_eq("module.var", run_script<std::string>(context, "module.var = 'test'; module.var"), "test");
 	check_eq("var", var, "test");
 
-	check_eq("module.fun",
-		run_script<int>(context, "module.fun(100)"), 101);
+	check_eq("module.fun", run_script<int>(context, "module.fun(100)"), 101);
 
-	check_eq("module.rprop",
-		run_script<int>(context, "module.rprop"), 2);
-	check_eq("module.wrop",
-		run_script<int>(context, "++module.wprop"), 3);
+	check_eq("module.rprop", run_script<int>(context, "module.rprop"), 2);
+	check_eq("module.wrop", run_script<int>(context, "++module.wprop"), 3);
 	check_eq("x", x, 2);
 
 	auto captured = std::make_shared<int>(17);
 	std::weak_ptr<int> weak = captured;
 	v8pp::module accessors(context.isolate());
 	int reads = 0;
-	accessors.property("tracked", [captured, &reads] { ++reads; return *captured; },
+	accessors.property(
+		"tracked",
+		[captured, &reads]
+		{
+			++reads;
+			return *captured;
+		},
 		[captured](int value) { *captured = value; });
 	context.module("accessors", accessors);
 	captured.reset();
@@ -105,17 +100,18 @@ void test_module()
 		int value = 63;
 	};
 	v8pp::module direct(context.isolate());
-	direct.property("wrapped", [&context](v8::Local<v8::Name>, v8::PropertyCallbackInfo<v8::Value> const& info)
-		{
-			auto* isolate = info.GetIsolate();
-			v8pp::cleanup(isolate);
-			v8pp::class_<wrapped_result> binding(isolate);
-			binding.ctor<>().var("value", &wrapped_result::value);
-			context.class_("WrappedResult", binding);
-			auto fresh = context.run_script("globalThis.fresh = new WrappedResult(); fresh");
-			auto* result = v8pp::class_<wrapped_result>::unwrap_object(isolate, fresh);
-			info.GetReturnValue().Set(v8pp::to_v8(isolate, result));
-		});
+	auto const wrapped_getter = [&context](v8::Local<v8::Name>, v8::PropertyCallbackInfo<v8::Value> const& info)
+	{
+		auto* isolate = info.GetIsolate();
+		v8pp::cleanup(isolate);
+		v8pp::class_<wrapped_result> binding(isolate);
+		binding.ctor<>().var("value", &wrapped_result::value);
+		context.class_("WrappedResult", binding);
+		auto fresh = context.run_script("globalThis.fresh = new WrappedResult(); fresh");
+		auto* result = v8pp::class_<wrapped_result>::unwrap_object(isolate, fresh);
+		info.GetReturnValue().Set(v8pp::to_v8(isolate, result));
+	};
+	direct.property("wrapped", wrapped_getter);
 	context.module("directAccess", direct);
 	check("in-flight direct getter cannot return a fresh generation wrapper", run_script<bool>(context, R"(
 		try { directAccess.wrapped; false; }

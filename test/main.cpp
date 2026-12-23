@@ -1,38 +1,26 @@
-#include <iostream>
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
-#include <memory>
-#include <vector>
 #include <exception>
-#include <stdexcept>
+#include <iostream>
 #include <string>
+#include <string_view>
+#include <vector>
 
-#include <v8.h>
-#include <libplatform/libplatform.h>
-
-#include "v8pp/context.hpp"
+#include "v8_runtime.hpp"
 #include "v8pp/version.hpp"
-
-#if V8PP_ENABLE_MANAGED_WRAPPERS
-#include <cppgc/platform.h>
-#endif
-
-static v8::Platform* wrapper_platform;
 
 v8::Platform* managed_test_platform()
 {
-	return wrapper_platform;
+	return v8pp::test::runtime::managed_platform();
 }
 
 v8pp::context make_test_context()
 {
-	v8pp::context ctx(v8pp::context::options{.managed_wrapper_platform = managed_test_platform()});
-	if (ctx.has_managed_wrappers(ctx.isolate()) != (managed_test_platform() != nullptr))
-		throw std::logic_error("test isolate did not select the requested wrapper backend");
-	return ctx;
+	return v8pp::test::runtime::make_context();
 }
 
-bool run_tests(std::vector<std::string> const& selected)
+bool run_tests(std::vector<std::string_view> const& selected)
 {
 	void test_type_info();
 	void test_utility();
@@ -57,7 +45,12 @@ bool run_tests(std::vector<std::string> const& selected)
 	void test_adversarial();
 	void test_thread_safety();
 
-	std::pair<char const*, void (*)()> tests[] = {
+	struct test_group
+	{
+		std::string_view name;
+		void (*run)();
+	};
+	constexpr test_group tests[] = {
 		{ "test_type_info", test_type_info },
 		{ "test_utility", test_utility },
 		{ "test_context", test_context },
@@ -82,22 +75,24 @@ bool run_tests(std::vector<std::string> const& selected)
 		{ "test_thread_safety", test_thread_safety },
 	};
 
-	for (auto const& name : selected)
+	for (auto name : selected)
 	{
-		if (std::none_of(std::begin(tests), std::end(tests), [&name](auto const& test)
-				{ return name == test.first; }))
+		if (std::ranges::find(tests, name, &test_group::name) == std::end(tests))
 		{
 			std::cerr << "Unknown test group: " << name << '\n';
 			return false;
 		}
 	}
-	for (auto const& test : tests)
+	for (auto const& [name, run] : tests)
 	{
-		if (!selected.empty() && std::find(selected.begin(), selected.end(), test.first) == selected.end()) continue;
-		std::cout << test.first;
+		if (!selected.empty() && std::ranges::find(selected, name) == selected.end())
+		{
+			continue;
+		}
+		std::cout << name;
 		try
 		{
-			test.second();
+			run();
 			std::cout << " ok";
 		}
 		catch (std::exception const& ex)
@@ -111,26 +106,38 @@ bool run_tests(std::vector<std::string> const& selected)
 }
 
 int main(int argc, char const* argv[])
+try
 {
 	// V8 frames may terminate instead of unwinding callback exceptions to the test runner.
-	std::set_terminate([]()
+	std::set_terminate(
+		[]()
 		{
 			if (std::exception_ptr e = std::current_exception())
 			{
-				try { std::rethrow_exception(e); }
-				catch (std::exception const& ex) { std::cerr << "\nterminate: uncaught " << ex.what() << std::endl; }
-				catch (...) { std::cerr << "\nterminate: uncaught non-std exception" << std::endl; }
+				try
+				{
+					std::rethrow_exception(e);
+				}
+				catch (std::exception const& ex)
+				{
+					std::cerr << "\nterminate: uncaught " << ex.what() << std::endl;
+				}
+				catch (...)
+				{
+					std::cerr << "\nterminate: uncaught non-std exception" << std::endl;
+				}
 			}
-			std::abort(); });
+			std::abort();
+		});
 
 	std::vector<std::string> scripts;
-	std::vector<std::string> selected_tests;
+	std::vector<std::string_view> selected_tests;
 	std::string lib_path;
 	bool do_tests = false;
 
 	for (int i = 1; i < argc; ++i)
 	{
-		std::string const arg = argv[i];
+		std::string_view const arg = argv[i];
 		if (arg == "-h" || arg == "--help")
 		{
 			std::cout << "Usage: " << argv[0] << " [arguments] [script]\n"
@@ -145,17 +152,19 @@ int main(int argc, char const* argv[])
 		else if (arg == "-v" || arg == "--version")
 		{
 			std::cout << "V8 version " << v8::V8::GetVersion() << std::endl;
-			std::cout << "v8pp version " << v8pp::version()
-					  << " (major=" << v8pp::version_major()
-					  << " minor=" << v8pp::version_minor()
-					  << " patch=" << v8pp::version_patch()
-					  << ")\n";
+			std::cout << "v8pp version " << v8pp::version() << " (major=" << v8pp::version_major() << " minor=" << v8pp::version_minor()
+					  << " patch=" << v8pp::version_patch() << ")\n";
 			std::cout << "v8pp build options " << v8pp::build_options() << std::endl;
 		}
 		else if (arg == "--lib-path")
 		{
 			++i;
-			if (i < argc) lib_path = argv[i];
+			if (i == argc)
+			{
+				std::cerr << "--lib-path requires a directory\n";
+				return EXIT_FAILURE;
+			}
+			lib_path = argv[i];
 		}
 		else if (arg == "--run-tests")
 		{
@@ -173,67 +182,54 @@ int main(int argc, char const* argv[])
 		}
 		else
 		{
-			scripts.push_back(arg);
+			scripts.emplace_back(arg);
 		}
 	}
 
-	// allow Isolate::RequestGarbageCollectionForTesting() before Initialize()
-	// for v8pp::class_ tests
-	v8::V8::SetFlagsFromString("--expose_gc");
-
-	// v8::V8::InitializeICU();
-	v8::V8::InitializeExternalStartupData(argv[0]);
-#if V8_MAJOR_VERSION >= 7
-	std::unique_ptr<v8::Platform> platform(v8::platform::NewDefaultPlatform());
-#else
-	std::unique_ptr<v8::Platform> platform(v8::platform::CreateDefaultPlatform());
-#endif
-	v8::V8::InitializePlatform(platform.get());
-	v8::V8::Initialize();
-
-#if V8PP_ENABLE_MANAGED_WRAPPERS
-	cppgc::InitializeProcess();
-	wrapper_platform = platform.get();
-#endif
-
-	int result = EXIT_SUCCESS;
-	try
+	v8pp::test::runtime runtime(argv[0]);
+	std::cout << "Wrapper backend: " << (managed_test_platform() ? "managed" : "portable") << '\n';
+	if ((do_tests || scripts.empty()) && !run_tests(selected_tests))
 	{
-		std::cout << "Wrapper backend: " << (managed_test_platform() ? "managed" : "portable") << '\n';
-		if ((do_tests || scripts.empty()) && !run_tests(selected_tests))
+		return EXIT_FAILURE;
+	}
+	if (!scripts.empty())
+	{
+		auto context = make_test_context();
+		if (!lib_path.empty())
 		{
-			result = EXIT_FAILURE;
+			context.set_lib_path(lib_path);
 		}
-		if (result == EXIT_SUCCESS && !scripts.empty())
+		for (std::string const& script : scripts)
 		{
-			auto context = make_test_context();
-			if (!lib_path.empty())
+			auto* isolate = context.isolate();
+			v8::HandleScope scope(isolate);
+			v8::TryCatch caught(isolate);
+			if (context.run_file(script).IsEmpty() || caught.HasCaught())
 			{
-				context.set_lib_path(lib_path);
-			}
-			for (std::string const& script : scripts)
-			{
-				v8::HandleScope scope(context.isolate());
-				context.run_file(script);
+				std::cerr << script << ": ";
+				if (auto message = caught.Message(); !message.IsEmpty())
+				{
+					v8::String::Utf8Value text(isolate, message->Get());
+					std::cerr << (*text ? *text : "JavaScript exception") << '\n';
+				}
+				else
+				{
+					std::cerr << "script execution failed\n";
+				}
+				return EXIT_FAILURE;
 			}
 		}
 	}
-	catch (std::exception const& ex)
-	{
-		std::cerr << ex.what() << std::endl;
-		result = EXIT_FAILURE;
-	}
-
-#if V8PP_ENABLE_MANAGED_WRAPPERS
-	wrapper_platform = nullptr;
-	cppgc::ShutdownProcess();
-#endif
-	v8::V8::Dispose();
-#if V8_MAJOR_VERSION > 9 || (V8_MAJOR_VERSION == 9 && V8_MINOR_VERSION >= 8)
-	v8::V8::DisposePlatform();
-#else
-	v8::V8::ShutdownPlatform();
-#endif
-
-	return result;
+	return EXIT_SUCCESS;
+}
+catch (std::exception const& ex)
+{
+	std::fputs(ex.what(), stderr);
+	std::fputc('\n', stderr);
+	return EXIT_FAILURE;
+}
+catch (...)
+{
+	std::fputs("Unexpected non-standard exception\n", stderr);
+	return EXIT_FAILURE;
 }

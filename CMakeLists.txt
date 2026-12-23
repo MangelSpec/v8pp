@@ -1,21 +1,27 @@
-cmake_minimum_required(VERSION 3.12)
+cmake_minimum_required(VERSION 3.20)
 
-# CMP0091: use CMAKE_MSVC_RUNTIME_LIBRARY instead of compiler flags
-if(POLICY CMP0091)
-	cmake_policy(SET CMP0091 NEW)
-endif()
-
+include(cmake/ConfigHeader.cmake)
 project(v8pp
-	VERSION 3.0.0
+	VERSION ${V8PP_VERSION}
 	DESCRIPTION "Bind C++ functions and classes into V8 JavaScript engine"
 	HOMEPAGE_URL https://github.com/pmed/v8pp
 	LANGUAGES CXX
 )
 
-# The C++ standard and /Zc:__cplusplus are requirements of the v8pp target
-# itself (target_compile_features / target_compile_options in v8pp/CMakeLists.txt),
-# not global state. Consuming v8pp via add_subdirectory therefore leaves the
-# parent project's own standard and flags untouched.
+# Keep compiler policy private to this project's own translation units.
+# Only the standard, V8 ABI and accurate __cplusplus are consumer requirements.
+function(v8pp_target_defaults target)
+	set_target_properties(${target} PROPERTIES
+		CXX_STANDARD 23
+		CXX_STANDARD_REQUIRED ON
+		CXX_EXTENSIONS OFF)
+	if(MSVC)
+		target_compile_options(${target} PRIVATE
+			/GR- /EHsc /permissive- /W4 $<$<CXX_COMPILER_ID:MSVC>:/Zc:preprocessor> /utf-8)
+	else()
+		target_compile_options(${target} PRIVATE -fno-rtti -fexceptions -Wall -Wextra -Wpedantic)
+	endif()
+endfunction()
 
 if (MSVC)
 	# static CRT when using a custom V8 monolith built with /MT
@@ -28,16 +34,9 @@ option(BUILD_SHARED_LIBS "Build shared library" ON)
 option(BUILD_TESTING "Build and run tests" OFF)
 option(BUILD_DOCUMENTATION "Build documentation" OFF)
 option(BUILD_BENCHMARKS "Build benchmarks" OFF)
-option(V8PP_ENABLE_DISPATCH_DIAGNOSTICS "Count native binding dispatch operations" OFF)
 
 # Custom project options
-option(V8PP_HEADER_ONLY "Header-only library" OFF)
-set(V8PP_ISOLATE_DATA_SLOT 0 CACHE STRING "v8::Isolate data slot number, used in v8pp for shared data")
-set(V8PP_PLUGIN_INIT_PROC_NAME "v8pp_module_init" CACHE STRING "v8pp plugin initialization procedure name")
 set(V8PP_PLUGIN_SUFFIX ${CMAKE_SHARED_MODULE_SUFFIX} CACHE STRING "v8pp plugin filename suffix")
-option(V8PP_PRETTIFY_TYPENAMES "v8pp registered classes will have prettier typeid names" ON)
-option(V8PP_ENABLE_MANAGED_WRAPPERS "Enable opt-in managed wrappers with the pinned Windows x64 V8 monolith" OFF)
-set(V8PP_MANAGED_WRAPPERS_DATA_SLOT 1 CACHE STRING "Isolate data slot reserved by v8pp managed isolates")
 option(V8_COMPRESS_POINTERS "Use new V8 ABI with V8_COMPRESS_POINTERS and V8_31BIT_SMIS_ON_64BIT_ARCH" ON)
 option(V8_ENABLE_SANDBOX "Enable sandboxing in V8" OFF)
 
