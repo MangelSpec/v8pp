@@ -173,6 +173,7 @@ V8PP_IMPL void external_data::destroy_record(record* entry) noexcept
 V8PP_IMPL void external_data::revoke(group_state& state)
 {
 	state.live = false;
+	state.binding = nullptr;
 	while (!state.records.empty())
 	{
 		clear(*state.records.begin());

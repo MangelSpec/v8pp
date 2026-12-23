@@ -116,7 +116,7 @@ void set_typed_property(Set& setter, v8::Local<v8::Object> receiver, v8::Local<v
 	}
 	else
 	{
-		auto* obj = borrow_receiver<SetClass, Traits>(isolate, receiver, &guard.wrapper);
+		auto* obj = borrow_receiver<SetClass, Traits>(guard.callback, receiver, &guard.wrapper);
 		if (!obj)
 		{
 			throw std::runtime_error("setting property on non-existent C++ object");
@@ -141,7 +141,7 @@ void property_get(v8::Local<v8::Name> name, v8::PropertyCallbackInfo<v8::Value> 
 		}
 		else
 		{
-			auto* obj = borrow_receiver<GetClass, Traits>(isolate, property_receiver(info));
+			auto* obj = borrow_receiver<GetClass, Traits>(callback, property_receiver(info));
 			if (!obj)
 			{
 				throw std::runtime_error("accessing property on non-existent C++ object");
@@ -193,7 +193,7 @@ void property_set(v8::Local<v8::Name> name, v8::Local<v8::Value> value, setter_c
 		}
 		else
 		{
-			auto* obj = borrow_receiver<SetClass, Traits>(isolate, property_receiver(info));
+			auto* obj = borrow_receiver<SetClass, Traits>(callback, property_receiver(info));
 			if (!obj)
 			{
 				throw std::runtime_error("setting property on non-existent C++ object");

@@ -9,6 +9,7 @@ namespace v8pp::detail {
 struct dispatch_counts
 {
 	std::uint64_t receiver_checks = 0;
+	// Registry searches for the expected receiver type, excluding class-bound callbacks that already know it.
 	std::uint64_t expected_class_lookups = 0;
 	std::uint64_t derived_registry_probes = 0;
 	std::uint64_t shared_owner_copies = 0;
