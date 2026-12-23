@@ -1,0 +1,38 @@
+# Run through a translation unit that instantiates the binding under review.
+InheritParentConfig: false
+Checks: >
+  -*,
+  clang-analyzer-core.NullDereference,
+  clang-analyzer-core.StackAddressEscape,
+  clang-analyzer-core.uninitialized.Assign,
+  clang-analyzer-core.uninitialized.Branch,
+  clang-analyzer-core.uninitialized.UndefReturn,
+  clang-analyzer-cplusplus.InnerPointer,
+  clang-analyzer-cplusplus.NewDelete,
+  clang-analyzer-cplusplus.NewDeleteLeaks,
+  bugprone-dangling-handle,
+  bugprone-exception-escape,
+  bugprone-return-const-ref-from-parameter,
+  bugprone-sizeof-expression,
+  bugprone-unchecked-optional-access,
+  bugprone-unused-raii,
+  bugprone-use-after-move,
+  cppcoreguidelines-avoid-non-const-global-variables,
+  cppcoreguidelines-pro-type-member-init,
+  cppcoreguidelines-slicing,
+  cppcoreguidelines-special-member-functions,
+  modernize-make-unique,
+  modernize-use-nullptr,
+  modernize-use-override,
+  performance-for-range-copy,
+  performance-inefficient-vector-operation,
+  performance-move-const-arg,
+  performance-unnecessary-copy-initialization,
+  performance-unnecessary-value-param
+WarningsAsErrors: ''
+HeaderFilterRegex: '(^|[/\\])(v8pp|test|bench|plugins|examples)[/\\]'
+ExcludeHeaderFilterRegex: '(^|[/\\])(third_party|node_modules|out|build|install|vcpkg_installed|generated)[/\\]'
+SystemHeaders: false
+CheckOptions:
+  cppcoreguidelines-special-member-functions.AllowMissingMoveFunctionsWhenCopyIsDeleted: 'true'
+  cppcoreguidelines-special-member-functions.AllowImplicitlyDeletedCopyOrMove: 'true'
