@@ -1,8 +1,16 @@
 #pragma once
 
 #include <algorithm>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -13,16 +21,17 @@
 #include "v8pp/function.hpp"
 #include "v8pp/managed_wrappers.hpp"
 #include "v8pp/native_dispatch.hpp"
+#include "v8pp/object.hpp"
 #include "v8pp/overload.hpp"
 #include "v8pp/property.hpp"
 #include "v8pp/ptr_traits.hpp"
 #include "v8pp/type_info.hpp"
 
-#if V8_MAJOR_VERSION > 13 || (V8_MAJOR_VERSION == 13 && V8_MINOR_VERSION >= 3)
+// Some Node distributions still omit this header while exposing the isolate API.
+#if (V8_MAJOR_VERSION > 13 || (V8_MAJOR_VERSION == 13 && V8_MINOR_VERSION >= 3)) && __has_include(<v8-external-memory-accounter.h>)
 #include <v8-external-memory-accounter.h>
+#define V8PP_HAS_EXTERNAL_MEMORY_ACCOUNTER 1
 #endif
-#include "v8pp/object.hpp"
-
 #if V8PP_ENABLE_MANAGED_WRAPPERS
 #include <cppgc/cross-thread-persistent.h>
 #include <cppgc/garbage-collected.h>
@@ -67,6 +76,11 @@ struct weak_wrapper
 {
 	explicit weak_wrapper(classes& state);
 	virtual ~weak_wrapper() = default;
+	weak_wrapper(weak_wrapper const&) = delete;
+	weak_wrapper& operator=(weak_wrapper const&) = delete;
+	weak_wrapper(weak_wrapper&&) = delete;
+	weak_wrapper& operator=(weak_wrapper&&) = delete;
+
 	virtual void collect() = 0;
 	void make_weak(v8::Global<v8::Object>& handle);
 	void reset_weak_handle();
@@ -86,9 +100,13 @@ public:
 	using const_pointer_type = typename Traits::const_pointer_type;
 	using object_id = typename Traits::object_id;
 
-	using ctor_function = std::function<std::pair<pointer_type, size_t>(v8::FunctionCallbackInfo<v8::Value> const& args)>;
+	using ctor_function =
+		std::function<std::pair<pointer_type, size_t>(v8::FunctionCallbackInfo<v8::Value> const&, conversion_guard const&)>;
 	using dtor_function = std::function<void(v8::Isolate*, pointer_type const&)>;
-	using cast_function = pointer_type (*)(pointer_type const&);
+	// The built-in shared owner stays pinned while the cast graph adjusts the address.
+	using cast_traits = std::conditional_t<std::same_as<Traits, shared_ptr_traits>, raw_ptr_traits, Traits>;
+	using cast_pointer = typename cast_traits::pointer_type;
+	using cast_function = cast_pointer (*)(cast_pointer const&);
 
 	object_registry(classes& state, v8::Isolate* isolate, type_info const& type, dtor_function&& dtor);
 
@@ -101,25 +119,23 @@ public:
 	~object_registry() override;
 	void retire() override;
 
-	v8::Isolate* isolate() { return isolate_; }
+	[[nodiscard]] v8::Isolate* isolate() const noexcept { return isolate_; }
 
-	v8::Local<v8::FunctionTemplate> class_function_template()
+	v8::Local<v8::FunctionTemplate> class_function_template() { return to_local(isolate_, func_); }
+
+	v8::Local<v8::FunctionTemplate> js_function_template() { return to_local(isolate_, js_func_); }
+
+	void set_auto_wrap_objects(bool auto_wrap) noexcept { auto_wrap_objects_ = auto_wrap; }
+	[[nodiscard]] bool auto_wrap_objects() const noexcept { return auto_wrap_objects_; }
+
+	template<typename Constructor>
+	void set_ctor(Constructor&& ctor)
 	{
-		return to_local(isolate_, func_);
+		ctor_ = std::make_shared<ctor_function>(std::forward<Constructor>(ctor));
 	}
-
-	v8::Local<v8::FunctionTemplate> js_function_template()
-	{
-		return to_local(isolate_, js_func_);
-	}
-
-	void set_auto_wrap_objects(bool auto_wrap) { auto_wrap_objects_ = auto_wrap; }
-	bool auto_wrap_objects() const { return auto_wrap_objects_; }
-
-	void set_ctor(ctor_function&& ctor) { ctor_ = std::make_shared<ctor_function>(std::move(ctor)); }
 
 	void add_base(object_registry& info, cast_function cast);
-	bool cast(pointer_type& ptr, type_info const& actual_type) const;
+	bool cast(cast_pointer& ptr, type_info const& actual_type) const;
 
 	void remove_object(object_id const& obj);
 	void remove_objects();
@@ -128,7 +144,7 @@ public:
 	v8::Local<v8::Object> find_v8_object_by_id(object_id const& id) const;
 
 	v8::Local<v8::Object> wrap_external(pointer_type const& object, size_t size);
-	v8::Local<v8::Object> wrap_object(v8::FunctionCallbackInfo<v8::Value> const& args);
+	v8::Local<v8::Object> wrap_object(v8::FunctionCallbackInfo<v8::Value> const& args, conversion_guard const& guard);
 
 	template<typename Create>
 	v8::Local<v8::Object> create_wrapped_object(Create&& create)
@@ -136,13 +152,25 @@ public:
 		native_dispatch_scope dispatch(isolate_);
 		auto self = shared_from_this();
 		factory_call factory(*this);
+		rethrow_scope errors(isolate_);
 		auto object = std::invoke(std::forward<Create>(create));
-		if (!object) return {};
+		if (!object)
+		{
+			return {};
+		}
 		auto const size = Traits::object_size(object);
+		if (errors.caught.HasCaught())
+		{
+			rollback_factory_result(object, size);
+			return {};
+		}
 		try
 		{
 			auto wrapped = wrap_object(object, size);
-			if (!wrapped.IsEmpty()) return wrapped;
+			if (!wrapped.IsEmpty())
+			{
+				return wrapped;
+			}
 		}
 		catch (...)
 		{
@@ -153,12 +181,16 @@ public:
 		return {};
 	}
 
+	// The caller owns the handle scope, including the exact wrapper retained by an iterator.
 	pointer_type unwrap_object(v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper = nullptr);
+	void* borrow_receiver(v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper);
 
 	std::unordered_map<std::string, std::function<v8::Local<v8::Value>(v8::Isolate*, pointer_type)>> const_properties;
 
 private:
 	struct external_replacement;
+	template<bool Borrow>
+	std::conditional_t<Borrow, void*, pointer_type> unwrap(v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper);
 
 	struct wrapped_object final : weak_wrapper
 	{
@@ -190,10 +222,9 @@ private:
 		object_id const id;
 	};
 
-	v8::Local<v8::Object> wrap_this(v8::Local<v8::Object> obj, pointer_type const& object, size_t size,
-		external_replacement const* replacement = nullptr);
-	v8::Local<v8::Object> wrap_object(pointer_type const& object, size_t size,
-		external_replacement const* replacement = nullptr);
+	v8::Local<v8::Object> wrap_this(
+		v8::Local<v8::Object> obj, pointer_type const& object, size_t size, external_replacement const* replacement = nullptr);
+	v8::Local<v8::Object> wrap_object(pointer_type const& object, size_t size, external_replacement const* replacement = nullptr);
 	void detach_object(object_id id);
 	void reset_object(std::unique_ptr<wrapped_object> wrapped);
 	bool apply_const_properties(v8::Local<v8::Object> obj, pointer_type const& ext);
@@ -204,6 +235,10 @@ private:
 	{
 		explicit factory_call(object_registry& registry);
 		~factory_call();
+		factory_call(factory_call const&) = delete;
+		factory_call& operator=(factory_call const&) = delete;
+		factory_call(factory_call&&) = delete;
+		factory_call& operator=(factory_call&&) = delete;
 
 		object_registry& registry;
 		factory_call* const previous;
@@ -215,20 +250,16 @@ private:
 		object_registry* info;
 		cast_function cast;
 
-		base_class_info(object_registry& info, cast_function cast)
-			: info(&info)
-			, cast(cast)
-		{
-		}
+		base_class_info(object_registry& info, cast_function cast) : info(&info), cast(cast) {}
 	};
 
 	struct object_entry
 	{
-		explicit object_entry(std::unique_ptr<wrapped_object> value)
-			: receipt(std::move(value))
-		{
-		}
+		explicit object_entry(std::unique_ptr<wrapped_object> value) : receipt(std::move(value)) {}
 
+		~object_entry() = default;
+		object_entry(object_entry const&) = delete;
+		object_entry& operator=(object_entry const&) = delete;
 		object_entry(object_entry&&) = delete;
 		object_entry& operator=(object_entry&&) = delete;
 
@@ -245,27 +276,15 @@ private:
 	v8::Global<v8::FunctionTemplate> func_;
 	v8::Global<v8::FunctionTemplate> js_func_;
 
-#if V8_MAJOR_VERSION > 13 || (V8_MAJOR_VERSION == 13 && V8_MINOR_VERSION >= 3)
+#if defined(V8PP_HAS_EXTERNAL_MEMORY_ACCOUNTER)
 	v8::ExternalMemoryAccounter external_memory_accounter_;
 
-	void increase_allocated_memory(size_t size)
-	{
-		external_memory_accounter_.Increase(isolate_, size);
-	}
+	void increase_allocated_memory(size_t size) { external_memory_accounter_.Increase(isolate_, size); }
 
-	void decrease_allocated_memory(size_t size)
-	{
-		external_memory_accounter_.Decrease(isolate_, size);
-	}
+	void decrease_allocated_memory(size_t size) { external_memory_accounter_.Decrease(isolate_, size); }
 #else
-	void increase_allocated_memory(size_t size)
-	{
-		isolate_->AdjustAmountOfExternalAllocatedMemory(static_cast<int64_t>(size));
-	}
-	void decrease_allocated_memory(size_t size)
-	{
-		isolate_->AdjustAmountOfExternalAllocatedMemory(-static_cast<int64_t>(size));
-	}
+	void increase_allocated_memory(size_t size) { isolate_->AdjustAmountOfExternalAllocatedMemory(static_cast<int64_t>(size)); }
+	void decrease_allocated_memory(size_t size) { isolate_->AdjustAmountOfExternalAllocatedMemory(-static_cast<int64_t>(size)); }
 #endif
 
 	std::shared_ptr<ctor_function> ctor_;
@@ -279,8 +298,8 @@ class classes final : public registration_lifetime
 {
 public:
 	template<typename Traits>
-	static object_registry<Traits>& add(v8::Isolate* isolate, type_info const& type,
-		typename object_registry<Traits>::dtor_function&& dtor);
+	static object_registry<Traits>& add(
+		v8::Isolate* isolate, type_info const& type, typename object_registry<Traits>::dtor_function&& dtor);
 
 	template<typename Traits>
 	static void remove(v8::Isolate* isolate, type_info const& type);
@@ -292,8 +311,10 @@ public:
 
 private:
 	friend void dispose_native_registrations(v8::Isolate*, std::exception_ptr*);
+	friend v8::Local<v8::Object> overload_receiver(v8::Isolate*, v8::Local<v8::Object>);
 	friend struct weak_wrapper;
-	template<typename> friend class object_registry;
+	template<typename>
+	friend class object_registry;
 
 	using classes_info = std::unordered_map<uintptr_t, std::shared_ptr<class_info>>;
 	classes_info classes_;
@@ -308,6 +329,7 @@ private:
 	};
 	static classes* instance(operation op, v8::Isolate* isolate);
 	explicit classes(v8::Isolate* isolate) : isolate_(isolate) {}
+	wrapper_registration* find_registration(v8::Local<v8::Value>& value, bool managed);
 	v8::Local<v8::Private> portable_key();
 	v8::Local<v8::Object> create_portable_cell(v8::Local<v8::Context> context);
 	bool idle() const noexcept override { return classes_.empty() && !pending_weak_; }
@@ -324,6 +346,19 @@ class class_;
 
 namespace detail {
 
+template<typename T, typename Traits>
+T* borrow_receiver(v8::Isolate* isolate, v8::Local<v8::Value> value, v8::Local<v8::Object>* wrapper)
+{
+	count_dispatch(&dispatch_counts::expected_class_lookups);
+	auto& registry = classes::find<Traits>(isolate, type_id<T>());
+	return static_cast<T*>(registry.borrow_receiver(value, wrapper));
+}
+
+// A base-class member can be exposed on the derived class's native receiver.
+template<typename T, typename Function>
+using class_callable = std::conditional_t<std::is_member_function_pointer_v<std::decay_t<Function>>,
+	typename function_traits<std::decay_t<Function>>::template pointer_type<T>, std::decay_t<Function>>;
+
 /// Holds begin/end function objects and provides V8 callbacks for the iterator protocol.
 /// Used by class_<T>::iterable() to implement Symbol.iterator.
 template<typename T, typename Traits, typename BeginFn, typename EndFn>
@@ -339,6 +374,22 @@ struct iterator_factory
 	{
 		begin_result current;
 		end_result end;
+		bool advancing = false;
+	};
+
+	struct advancement
+	{
+		explicit advancement(state& iter) : iter(iter)
+		{
+			if (std::exchange(iter.advancing, true))
+			{
+				throw std::runtime_error("iterator next() is already running");
+			}
+		}
+		~advancement() { iter.advancing = false; }
+		advancement(advancement const&) = delete;
+		advancement& operator=(advancement const&) = delete;
+		state& iter;
 	};
 
 	static void iterator_callback(v8::FunctionCallbackInfo<v8::Value> const& args)
@@ -353,8 +404,8 @@ struct iterator_factory
 			external_data::pin callback(args.Data());
 			auto& registry = classes::find<Traits>(isolate, type_id<T>());
 			auto registry_pin = registry.shared_from_this();
-			v8::Local<v8::Object> container;
-			auto self = Traits::template static_pointer_cast<T>(registry.unwrap_object(args.This(), &container));
+			conversion_guard guard{ callback, try_catch };
+			auto* self = borrow_receiver<T, Traits>(isolate, args.This(), &guard.wrapper);
 			if (!self)
 			{
 				throw std::runtime_error("calling [Symbol.iterator] on null instance");
@@ -362,10 +413,13 @@ struct iterator_factory
 
 			auto& factory = callback.get<iterator_factory>();
 
-			state iter_state{
-				std::invoke(factory.begin_fn, std::as_const(*self)),
-				std::invoke(factory.end_fn, std::as_const(*self)) };
-			if (!callback.live()) throw std::runtime_error("native iterator binding has been retired");
+			auto end = [&]() -> decltype(auto)
+			{
+				guard.check<T, Traits>();
+				return std::invoke(factory.end_fn, std::as_const(*self));
+			};
+			state iter_state{ std::invoke(factory.begin_fn, std::as_const(*self)), end() };
+			guard.check<T, Traits>();
 
 			v8::Local<v8::Context> context = isolate->GetCurrentContext();
 			v8::Local<v8::Object> iter_obj = v8::Object::New(isolate);
@@ -378,8 +432,8 @@ struct iterator_factory
 			}
 
 			// Retain the exact registration across later prototype changes on a delegate.
-			if (!state_ext.As<v8::Object>()->SetPrivate(context,
-							v8::Private::ForApi(isolate, v8pp::to_v8_name(isolate, "v8pp.iterator.container")), container)
+			if (!state_ext.As<v8::Object>()
+					->SetPrivate(context, v8::Private::ForApi(isolate, v8pp::to_v8_name(isolate, "v8pp.iterator.container")), guard.wrapper)
 					.FromMaybe(false) ||
 				!iter_obj->CreateDataProperty(context, v8pp::to_v8_name(isolate, "next"), next_fn).FromMaybe(false))
 			{
@@ -390,9 +444,19 @@ struct iterator_factory
 		}
 		catch (std::exception const& ex)
 		{
-			if (!try_catch.HasCaught()) throw_ex(isolate, ex.what());
+			if (!try_catch.HasCaught())
+			{
+				throw_ex(isolate, ex.what());
+			}
 		}
-		if (try_catch.HasCaught()) try_catch.ReThrow();
+		catch (...)
+		{
+			detail::throw_unknown_exception(isolate, try_catch);
+		}
+		if (try_catch.HasCaught())
+		{
+			try_catch.ReThrow();
+		}
 	}
 
 	static void next_callback(v8::FunctionCallbackInfo<v8::Value> const& args)
@@ -407,23 +471,28 @@ struct iterator_factory
 			external_data::pin callback(args.Data());
 			v8::Local<v8::Context> context = isolate->GetCurrentContext();
 			v8::Local<v8::Value> container;
-			if (!args.Data().As<v8::Object>()->GetPrivate(context,
-					v8::Private::ForApi(isolate, v8pp::to_v8_name(isolate, "v8pp.iterator.container"))).ToLocal(&container))
+			if (!args.Data()
+					.As<v8::Object>()
+					->GetPrivate(context, v8::Private::ForApi(isolate, v8pp::to_v8_name(isolate, "v8pp.iterator.container")))
+					.ToLocal(&container))
+			{
 				throw std::runtime_error("could not read native iterator container");
-			auto self = class_<T, Traits>::unwrap_object(isolate, container);
-			if (!self) throw std::runtime_error("native iterator container has been retired");
+			}
+			conversion_guard guard{ callback, try_catch };
+			if (!borrow_receiver<T, Traits>(isolate, container, &guard.wrapper))
+			{
+				throw std::runtime_error("native iterator container has been retired");
+			}
 			auto* iter_state = &callback.get<state>();
+			advancement active(*iter_state);
 			v8::Local<v8::Object> result = v8::Object::New(isolate);
 
-			if (iter_state->current == iter_state->end)
+			bool const done = iter_state->current == iter_state->end;
+			guard.check<T, Traits>();
+			if (done)
 			{
-				if (!result->CreateDataProperty(context,
-							   v8pp::to_v8_name(isolate, "value"),
-							   v8::Undefined(isolate))
-						.FromMaybe(false) ||
-					!result->CreateDataProperty(context,
-							   v8pp::to_v8_name(isolate, "done"),
-							   v8::Boolean::New(isolate, true))
+				if (!result->CreateDataProperty(context, v8pp::to_v8_name(isolate, "value"), v8::Undefined(isolate)).FromMaybe(false) ||
+					!result->CreateDataProperty(context, v8pp::to_v8_name(isolate, "done"), v8::Boolean::New(isolate, true))
 						.FromMaybe(false))
 				{
 					throw std::runtime_error("failed to create iterator result");
@@ -432,27 +501,37 @@ struct iterator_factory
 			else
 			{
 				external_data::result_scope conversion(callback);
-				if (!result->CreateDataProperty(context,
-							   v8pp::to_v8_name(isolate, "value"),
-							   v8pp::to_v8(isolate, *iter_state->current))
-						.FromMaybe(false) ||
-					!result->CreateDataProperty(context,
-							   v8pp::to_v8_name(isolate, "done"),
-							   v8::Boolean::New(isolate, false))
+				decltype(auto) item = *iter_state->current;
+				guard.check<T, Traits>();
+				auto value = v8pp::to_v8(isolate, std::forward<decltype(item)>(item));
+				guard.check<T, Traits>();
+				if (value.IsEmpty() || !result->CreateDataProperty(context, v8pp::to_v8_name(isolate, "value"), value).FromMaybe(false) ||
+					!result->CreateDataProperty(context, v8pp::to_v8_name(isolate, "done"), v8::Boolean::New(isolate, false))
 						.FromMaybe(false))
 				{
 					throw std::runtime_error("failed to create iterator result");
 				}
 				++iter_state->current;
+				guard.check<T, Traits>();
 			}
 
 			args.GetReturnValue().Set(result);
 		}
 		catch (std::exception const& ex)
 		{
-			if (!try_catch.HasCaught()) throw_ex(isolate, ex.what());
+			if (!try_catch.HasCaught())
+			{
+				throw_ex(isolate, ex.what());
+			}
 		}
-		if (try_catch.HasCaught()) try_catch.ReThrow();
+		catch (...)
+		{
+			detail::throw_unknown_exception(isolate, try_catch);
+		}
+		if (try_catch.HasCaught())
+		{
+			try_catch.ReThrow();
+		}
 	}
 };
 
@@ -473,7 +552,8 @@ struct to_primitive_invoker
 		{
 			native_dispatch_scope dispatch(isolate);
 			external_data::pin callback_data(args.Data());
-			auto self = class_<T, Traits>::unwrap_object(isolate, args.This());
+			conversion_guard guard{ callback_data, try_catch };
+			auto* self = borrow_receiver<T, Traits>(isolate, args.This(), &guard.wrapper);
 			if (!self)
 			{
 				throw std::runtime_error("calling [Symbol.toPrimitive] on null instance");
@@ -485,6 +565,7 @@ struct to_primitive_invoker
 			if (args.Length() > 0)
 			{
 				hint = from_v8<std::string>(isolate, args[0]);
+				guard.check<T, Traits>();
 			}
 
 			using return_type = typename function_traits<Function>::return_type;
@@ -499,22 +580,32 @@ struct to_primitive_invoker
 				decltype(auto) result = std::invoke(invoker.func, std::as_const(*self), std::move(hint_view));
 				if (!try_catch.HasCaught())
 				{
-					external_data::result_scope conversion(callback_data);
-					args.GetReturnValue().Set(to_v8(isolate, result));
+					set_callback_result(callback_data, args.GetReturnValue(), result);
 				}
 			}
 		}
 		catch (std::exception const& ex)
 		{
-			if (!try_catch.HasCaught()) throw_ex(isolate, ex.what());
+			if (!try_catch.HasCaught())
+			{
+				throw_ex(isolate, ex.what());
+			}
 		}
-		if (try_catch.HasCaught()) try_catch.ReThrow();
+		catch (...)
+		{
+			detail::throw_unknown_exception(isolate, try_catch);
+		}
+		if (try_catch.HasCaught())
+		{
+			try_catch.ReThrow();
+		}
 	}
 };
 
 } // namespace detail
 
-/// Interface to access C++ classes bound to V8
+/// Accesses a class registration while its isolate is entered and locked.
+/// The registration is borrowed and expires on destroy() or isolate-wide cleanup().
 template<typename T, typename Traits = raw_ptr_traits>
 class class_
 {
@@ -546,17 +637,17 @@ private:
 	{
 		static object_pointer_type call(v8::FunctionCallbackInfo<v8::Value> const& args)
 		{
-			return detail::call_from_v8<Traits>(Traits::template create<T, Args...>, args);
+			// This default factory has the same one-argument signature as a user-supplied ctor_function.
+			detail::external_data::pin callback(args.Data());
+			detail::rethrow_scope errors(args.GetIsolate());
+			detail::conversion_guard guard{ callback, errors.caught };
+			return detail::call_from_v8<Traits>(detail::checked_factory{ Traits::template create<T, Args...>, guard }, args);
 		}
 	};
 
-	static void object_destroy(v8::Isolate*, pointer_type const& ptr)
-	{
-		Traits::destroy(Traits::template static_pointer_cast<T>(ptr));
-	}
+	static void object_destroy(v8::Isolate*, pointer_type const& ptr) { Traits::destroy(Traits::template static_pointer_cast<T>(ptr)); }
 
-	explicit class_(v8::Isolate* isolate, detail::type_info const& existing)
-		: class_info_(detail::classes::find<Traits>(isolate, existing))
+	explicit class_(v8::Isolate* isolate, detail::type_info const& existing) : class_info_(detail::classes::find<Traits>(isolate, existing))
 	{
 	}
 
@@ -564,12 +655,11 @@ public:
 	explicit class_(v8::Isolate* isolate, dtor_function destroy = &object_destroy)
 		: class_info_(detail::classes::add<Traits>(isolate, detail::type_id<T>(),
 			  [destroy = std::move(destroy)](v8::Isolate* isolate, pointer_type const& obj)
-			  {
-				  destroy(isolate, Traits::template static_pointer_cast<T>(obj));
-			  }))
+			  { destroy(isolate, Traits::template static_pointer_cast<T>(obj)); }))
 	{
 	}
 
+	~class_() = default;
 	class_(class_ const&) = delete;
 	class_& operator=(class_ const&) = delete;
 
@@ -577,19 +667,19 @@ public:
 	class_& operator=(class_&&) = delete;
 
 	/// Find existing class_ to extend bindings
-	static class_ extend(v8::Isolate* isolate)
-	{
-		return class_(isolate, detail::type_id<T>());
-	}
+	static class_ extend(v8::Isolate* isolate) { return class_(isolate, detail::type_id<T>()); }
 
 	/// Set class constructor signature
 	template<typename... Args, typename Create = object_create_from_v8<Args...>>
 	class_& ctor(ctor_function create = &Create::call)
 	{
-		class_info_.set_ctor([create = std::move(create)](v8::FunctionCallbackInfo<v8::Value> const& args)
-			{
+		auto factory = [create = std::move(create)](v8::FunctionCallbackInfo<v8::Value> const& args, detail::conversion_guard const&)
+		{
 			auto object = create(args);
-			return std::make_pair(object, Traits::object_size(object)); });
+			auto const size = Traits::object_size(object);
+			return std::pair{ std::move(object), size };
+		};
+		class_info_.set_ctor(std::move(factory));
 		return *this;
 	}
 
@@ -597,10 +687,14 @@ public:
 	template<typename... Args, typename... Defs>
 	class_& ctor(v8pp::defaults<Defs...> defs)
 	{
-		class_info_.set_ctor([defs = std::move(defs)](v8::FunctionCallbackInfo<v8::Value> const& args)
+		class_info_.set_ctor(
+			[defs = std::move(defs)](v8::FunctionCallbackInfo<v8::Value> const& args, detail::conversion_guard const& guard)
 			{
-			auto object = detail::call_from_v8<Traits>(Traits::template create<T, Args...>, args, defs);
-			return std::make_pair(object, Traits::object_size(object)); });
+				auto object =
+					detail::call_from_v8<Traits>(detail::checked_factory{ Traits::template create<T, Args...>, guard }, args, defs);
+				auto const size = Traits::object_size(object);
+				return std::pair{ std::move(object), size };
+			});
 		return *this;
 	}
 
@@ -615,10 +709,12 @@ public:
 			"Constructor factory must return object_pointer_type");
 
 		class_info_.set_ctor(
-			[func = F(std::forward<Function>(func)), defs = std::move(defs)](v8::FunctionCallbackInfo<v8::Value> const& args) mutable
+			[func = F(std::forward<Function>(func)), defs = std::move(defs)](
+				v8::FunctionCallbackInfo<v8::Value> const& args, detail::conversion_guard const& guard) mutable
 			{
-				auto object = detail::call_from_v8<Traits>(std::move(func), args, defs);
-				return std::make_pair(pointer_type(object), Traits::object_size(object));
+				auto object = detail::call_from_v8<Traits>(detail::checked_factory{ func, guard }, args, defs);
+				auto const size = Traits::object_size(object);
+				return std::pair{ pointer_type(std::move(object)), size };
 			});
 		return *this;
 	}
@@ -627,109 +723,79 @@ public:
 	/// Each factory must return object_pointer_type. Dispatched by arity + type matching (first-match-wins).
 	/// Accepts plain callables and v8pp::with_defaults() entries.
 	template<typename F1, typename F2, typename... Fs>
-	requires((detail::is_callable<std::decay_t<F1>>::value || is_overload_entry<std::decay_t<F1>>::value) && (detail::is_callable<std::decay_t<F2>>::value || is_overload_entry<std::decay_t<F2>>::value) && !std::is_member_function_pointer_v<std::decay_t<F1>> && !std::is_member_function_pointer_v<std::decay_t<F2>>)
+	requires((detail::is_callable<std::decay_t<F1>>::value || is_overload_entry<std::decay_t<F1>>::value) &&
+		(detail::is_callable<std::decay_t<F2>>::value || is_overload_entry<std::decay_t<F2>>::value) &&
+		!std::is_member_function_pointer_v<std::decay_t<F1>> && !std::is_member_function_pointer_v<std::decay_t<F2>>)
 	class_& ctor(F1&& f1, F2&& f2, Fs&&... fs)
 	{
-		using Set = detail::overload_set<
-			decltype(detail::make_overload_entry(std::forward<F1>(f1))),
-			decltype(detail::make_overload_entry(std::forward<F2>(f2))),
-			decltype(detail::make_overload_entry(std::forward<Fs>(fs)))...>;
+		using Set = detail::overload_set<decltype(detail::make_overload_entry(std::forward<F1>(f1))),
+			decltype(detail::make_overload_entry(std::forward<F2>(f2))), decltype(detail::make_overload_entry(std::forward<Fs>(fs)))...>;
 
 		class_info_.set_ctor(
-			[set = Set{ std::make_tuple(
-				 detail::make_overload_entry(std::forward<F1>(f1)),
-				 detail::make_overload_entry(std::forward<F2>(f2)),
-				 detail::make_overload_entry(std::forward<Fs>(fs))...) }](v8::FunctionCallbackInfo<v8::Value> const& args) mutable
+			[set = Set{ std::make_tuple(detail::make_overload_entry(std::forward<F1>(f1)),
+				 detail::make_overload_entry(std::forward<F2>(f2)), detail::make_overload_entry(std::forward<Fs>(fs))...) }](
+				v8::FunctionCallbackInfo<v8::Value> const& args, detail::conversion_guard const& guard) mutable
 			{
-				v8::Isolate* isolate = args.GetIsolate();
-				v8::TryCatch try_catch(isolate);
-				try
+				size_t const arg_count = args.Length();
+				object_pointer_type result{};
+				std::string errors;
+				auto check = [&guard]
 				{
-					size_t const arg_count = args.Length();
-					bool matched = false;
-					bool js_exception = false;
-					object_pointer_type result{};
-					std::string errors;
-
-					std::apply([&](auto&... entries)
-						{ ((matched || js_exception || [&]
-							   {
-								   using Entry = std::decay_t<decltype(entries)>;
-								   using F = typename detail::entry_func_type<Entry>::type;
-
-								   constexpr size_t min = detail::overload_arg_range<Entry>::min_args;
-								   constexpr size_t max = detail::overload_arg_range<Entry>::max_args;
-								   if (arg_count < min || arg_count > max)
-									   return false;
-
-								   if (arg_count > 0 && !detail::overload_types_match<F, Traits, detail::overload_arg_range<Entry>::num_defaults>(isolate, args, arg_count))
-									   return false;
-
-								   try
-								   {
-									   result = object_pointer_type(detail::call_ctor_entry<Traits>(entries, args));
-									   matched = true;
-									   return true;
-								   }
-								   catch (detail::argument_conversion_error const& ex)
-								   {
-									   if (try_catch.HasCaught())
-									   {
-										   js_exception = true;
-										   return true;
-									   }
-									   if (!errors.empty()) errors += "; ";
-									   errors += ex.what();
-									   return false;
-								   }
-							   }()),
-							  ...); }, set.entries);
-
-					if (js_exception)
+					guard.callback.check_conversion(guard.caught);
+				};
+				auto try_entry = [&]<typename F, typename Defaults>(overload_entry<F, Defaults>& entry)
+				{
+					using range = detail::overload_arg_range<overload_entry<F, Defaults>>;
+					if (arg_count < range::min_args || arg_count > range::max_args ||
+						!detail::overload_types_match<F, Traits, range::num_defaults>(check, args, arg_count))
 					{
-						try_catch.ReThrow();
-						return std::make_pair(pointer_type{}, size_t{});
+						return false;
 					}
-					if (!matched)
+					try
 					{
-						std::string msg = "No matching constructor overload for " + std::to_string(arg_count) + " argument(s)";
+						result = object_pointer_type(detail::call_ctor_entry<Traits>(entry, args, guard));
+						return true;
+					}
+					catch (detail::argument_conversion_error const& ex)
+					{
+						check();
 						if (!errors.empty())
 						{
-							msg += ". Tried: " + errors;
+							errors += "; ";
 						}
-						throw std::runtime_error(msg);
+						errors += ex.what();
+						return false;
 					}
+				};
 
-					if (try_catch.HasCaught())
-					{
-						try_catch.ReThrow();
-					}
-					return std::make_pair(pointer_type(result), Traits::object_size(result));
-				}
-				catch (...)
+				bool const matched = std::apply([&](auto&... entries) { return (try_entry(entries) || ...); }, set.entries);
+				if (!matched)
 				{
-					if (try_catch.HasCaught())
+					std::string msg = "No matching constructor overload for " + std::to_string(arg_count) + " argument(s)";
+					if (!errors.empty())
 					{
-						try_catch.ReThrow();
-						return std::make_pair(pointer_type{}, size_t{});
+						msg += ". Tried: " + errors;
 					}
-					throw;
+					throw std::runtime_error(msg);
 				}
+
+				auto const size = Traits::object_size(result);
+				return std::pair{ pointer_type(std::move(result)), size };
 			});
 		return *this;
 	}
 
-	/// Inhert from C++ class U
+	/// Inherits bindings from the C++ base class U.
 	template<typename U>
 	class_& inherit()
 	{
 		static_assert(std::derived_from<T, U>, "Class U should be base for class T");
 		v8::HandleScope scope(isolate());
-		// TODO: std::is_convertible<T*, U*> and check for duplicates in hierarchy?
 		auto& base = detail::classes::find<Traits>(isolate(), detail::type_id<U>());
-		class_info_.add_base(base, [](pointer_type const& ptr)
-			{ return pointer_type{ Traits::template static_pointer_cast<U>(
-				  Traits::template static_pointer_cast<T>(ptr)) }; });
+		using cast_traits = typename object_registry::cast_traits;
+		using cast_pointer = typename object_registry::cast_pointer;
+		class_info_.add_base(base, [](cast_pointer const& ptr)
+			{ return cast_pointer{ cast_traits::template static_pointer_cast<U>(cast_traits::template static_pointer_cast<T>(ptr)) }; });
 		class_info_.js_function_template()->Inherit(base.class_function_template());
 		return *this;
 	}
@@ -746,25 +812,25 @@ public:
 	template<typename Function>
 	class_& function(std::string_view name, Function&& func, v8::PropertyAttribute attr = v8::None)
 	{
-		constexpr auto effect = detail::is_const_member_function_v<std::decay_t<Function>> ? v8::SideEffectType::kHasNoSideEffect : v8::SideEffectType::kHasSideEffect;
+		constexpr auto effect = detail::is_const_member_function_v<std::decay_t<Function>> ? v8::SideEffectType::kHasNoSideEffect :
+																							 v8::SideEffectType::kHasSideEffect;
 		return function_impl(name, std::forward<Function>(func), effect, attr);
 	}
 
 	/// Set class member function with explicit side-effect type
 	template<typename Function>
-	class_& function(std::string_view name, Function&& func,
-		v8::SideEffectType side_effect, v8::PropertyAttribute attr = v8::None)
+	class_& function(std::string_view name, Function&& func, v8::SideEffectType side_effect, v8::PropertyAttribute attr = v8::None)
 	{
 		return function_impl(name, std::forward<Function>(func), side_effect, attr);
 	}
 
 	/// Set class member function with default parameter values
 	template<typename Function, typename... Defs>
-	class_& function(std::string_view name, Function&& func, v8pp::defaults<Defs...> defs,
-		v8::PropertyAttribute attr = v8::None)
+	class_& function(std::string_view name, Function&& func, v8pp::defaults<Defs...> defs, v8::PropertyAttribute attr = v8::None)
 	{
-		constexpr auto effect = detail::is_const_member_function_v<std::decay_t<Function>> ? v8::SideEffectType::kHasNoSideEffect : v8::SideEffectType::kHasSideEffect;
-		return function_impl(name, std::forward<Function>(func), std::move(defs), effect, attr);
+		constexpr auto effect = detail::is_const_member_function_v<std::decay_t<Function>> ? v8::SideEffectType::kHasNoSideEffect :
+																							 v8::SideEffectType::kHasSideEffect;
+		return function_impl(name, std::forward<Function>(func), effect, attr, std::move(defs));
 	}
 
 	/// Set class function with Fast API callback
@@ -773,13 +839,14 @@ public:
 	{
 		using F = typename fast_function<FuncPtr>::func_type;
 		constexpr bool is_mem_fun = std::is_member_function_pointer_v<F>;
-		constexpr auto side_effect = detail::is_const_member_function_v<F> ? v8::SideEffectType::kHasNoSideEffect : v8::SideEffectType::kHasSideEffect;
+		constexpr auto side_effect =
+			detail::is_const_member_function_v<F> ? v8::SideEffectType::kHasNoSideEffect : v8::SideEffectType::kHasSideEffect;
 
 		v8::HandleScope scope(isolate());
 
 		v8::Local<v8::Name> v8_name = v8pp::to_v8_name(isolate(), name);
-		auto wrapped_fun = wrap_function_template<FuncPtr, Traits>(isolate(),
-			fast_function<FuncPtr>{}, side_effect, &class_info_.callbacks);
+		auto wrapped_fun =
+			wrap_function_template<FuncPtr, Traits>(isolate(), fast_function<FuncPtr>{}, side_effect, &class_info_.callbacks);
 
 		v8::Local<v8::FunctionTemplate> js_func = class_info_.js_function_template();
 		js_func->PrototypeTemplate()->Set(v8_name, wrapped_fun, attr);
@@ -792,14 +859,15 @@ public:
 
 	/// Set multiple overloaded member/static functions
 	template<typename F1, typename F2, typename... Fs>
-	requires(detail::is_callable<std::decay_t<F2>>::value || std::is_member_function_pointer_v<std::decay_t<F2>> || is_overload_entry<std::decay_t<F2>>::value)
+	requires(detail::is_callable<std::decay_t<F2>>::value || std::is_member_function_pointer_v<std::decay_t<F2>> ||
+		is_overload_entry<std::decay_t<F2>>::value)
 	class_& function(std::string_view name, F1&& f1, F2&& f2, Fs&&... fs)
 	{
 		v8::HandleScope scope(isolate());
 
 		v8::Local<v8::Name> v8_name = v8pp::to_v8_name(isolate(), name);
-		v8::Local<v8::Data> wrapped_fun = detail::wrap_class_overload_template<Traits>(isolate(), &class_info_.callbacks,
-			std::forward<F1>(f1), std::forward<F2>(f2), std::forward<Fs>(fs)...);
+		v8::Local<v8::Data> wrapped_fun = detail::wrap_class_overload_template<Traits>(
+			isolate(), &class_info_.callbacks, std::forward<F1>(f1), std::forward<F2>(f2), std::forward<Fs>(fs)...);
 
 		v8::Local<v8::FunctionTemplate> js_func = class_info_.js_function_template();
 		js_func->PrototypeTemplate()->Set(v8_name, wrapped_fun);
@@ -810,8 +878,7 @@ public:
 
 	/// Set class member variable
 	template<typename Attribute>
-	class_& var(std::string_view name, Attribute attribute,
-		v8::SideEffectType getter_effect = v8::SideEffectType::kHasSideEffect)
+	class_& var(std::string_view name, Attribute attribute, v8::SideEffectType getter_effect = v8::SideEffectType::kHasSideEffect)
 	{
 		static_assert(std::is_member_object_pointer_v<Attribute>, "Attribute must be pointer to member data");
 
@@ -821,7 +888,7 @@ public:
 		attribute_type attr = attribute;
 
 		v8::Local<v8::Name> v8_name = v8pp::to_v8_name(isolate(), name);
-		v8::Local<v8::Value> data = detail::external_data::set(isolate(), std::forward<attribute_type>(attr), &class_info_.callbacks);
+		v8::Local<v8::Value> data = detail::external_data::set(isolate(), attr, &class_info_.callbacks);
 #if V8_MAJOR_VERSION > 12 || (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION >= 9)
 		// V8 12.9+ removed ObjectTemplate::SetAccessor (crbug.com/336325111).
 		// Use SetAccessorProperty on PrototypeTemplate with FunctionTemplate-based
@@ -829,52 +896,32 @@ public:
 		// preserving correct prototype chain semantics (properties can be overridden
 		// via Object.defineProperty on derived prototypes).
 		// See: https://www.mail-archive.com/v8-dev@googlegroups.com/msg162125.html
-		auto getter_template = v8::FunctionTemplate::New(isolate(),
-			&member_get_fn<attribute_type>, data,
-			v8::Local<v8::Signature>(), 0,
-			v8::ConstructorBehavior::kThrow,
-			getter_effect);
-		auto setter_template = v8::FunctionTemplate::New(isolate(),
-			&member_set_fn<attribute_type>, data,
-			v8::Local<v8::Signature>(), 0,
-			v8::ConstructorBehavior::kThrow,
-			v8::SideEffectType::kHasSideEffect);
+		auto getter_template = v8::FunctionTemplate::New(
+			isolate(), &member_get_fn<attribute_type>, data, v8::Local<v8::Signature>(), 0, v8::ConstructorBehavior::kThrow, getter_effect);
+		auto setter_template = v8::FunctionTemplate::New(isolate(), &member_set_fn<attribute_type>, data, v8::Local<v8::Signature>(), 0,
+			v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect);
 		class_info_.js_function_template()->PrototypeTemplate()->SetAccessorProperty(
-			v8_name, getter_template, setter_template,
-			v8::PropertyAttribute(v8::DontDelete));
+			v8_name, getter_template, setter_template, v8::PropertyAttribute(v8::DontDelete));
 #else
 		v8::AccessorNameGetterCallback getter = &member_get<attribute_type>;
 		v8::AccessorNameSetterCallback setter = &member_set<attribute_type>;
-		class_info_.js_function_template()
-			->PrototypeTemplate()
-			->SetAccessor(v8_name, getter, setter, data,
-#if V8_MAJOR_VERSION < 12 || (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION < 1)
-				v8::DEFAULT,
-#endif
-				v8::PropertyAttribute(v8::DontDelete),
-				getter_effect,
-				v8::SideEffectType::kHasSideEffect);
+		detail::set_class_accessor(class_info_.js_function_template()->PrototypeTemplate(), v8_name, getter, setter, data, getter_effect);
 #endif
 		return *this;
 	}
 
 	/// Set read/write class property with getter and setter
 	template<typename GetFunction, typename SetFunction = detail::none>
-	requires(!is_fast_function<std::decay_t<GetFunction>>::value &&
-		!std::same_as<std::decay_t<SetFunction>, v8::SideEffectType>)
+	requires(!is_fast_function<std::decay_t<GetFunction>>::value && !std::same_as<std::decay_t<SetFunction>, v8::SideEffectType>)
 	class_& property(std::string_view name, GetFunction&& get, SetFunction&& set = {},
 		v8::SideEffectType getter_effect = v8::SideEffectType::kHasSideEffect)
 	{
-		using Getter = typename std::conditional_t<std::is_member_function_pointer_v<GetFunction>,
-			typename detail::function_traits<GetFunction>::template pointer_type<T>,
-			typename std::decay_t<GetFunction>>;
+		using Getter = detail::class_callable<T, GetFunction>;
+		using Setter = detail::class_callable<T, SetFunction>;
 
-		using Setter = typename std::conditional_t<std::is_member_function_pointer_v<SetFunction>,
-			typename detail::function_traits<SetFunction>::template pointer_type<T>,
-			typename std::decay_t<SetFunction>>;
-
-		static_assert(std::is_member_function_pointer_v<GetFunction> || detail::is_callable<Getter>::value, "GetFunction must be callable");
-		static_assert(std::is_member_function_pointer_v<SetFunction> || detail::is_callable<Setter>::value || std::same_as<Setter, detail::none>, "SetFunction must be callable");
+		static_assert(std::is_member_function_pointer_v<Getter> || detail::callable<Getter>, "GetFunction must be callable");
+		static_assert(std::is_member_function_pointer_v<Setter> || detail::callable<Setter> || std::same_as<Setter, detail::none>,
+			"SetFunction must be callable");
 
 		using GetClass = std::conditional_t<detail::function_with_object<Getter, T>, T, detail::none>;
 		using SetClass = std::conditional_t<detail::function_with_object<Setter, T>, T, detail::none>;
@@ -884,6 +931,8 @@ public:
 		v8::HandleScope scope(isolate());
 
 		v8::Local<v8::String> v8_name = v8pp::to_v8_name(isolate(), name);
+		auto data = detail::external_data::set(isolate(),
+			property_type(Getter(std::forward<GetFunction>(get)), Setter(std::forward<SetFunction>(set))), &class_info_.callbacks);
 #if V8_MAJOR_VERSION > 12 || (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION >= 9)
 		// V8 12.9+ removed ObjectTemplate::SetAccessor (crbug.com/336325111).
 		// Use SetAccessorProperty on PrototypeTemplate with FunctionTemplate-based
@@ -899,13 +948,8 @@ public:
 				"(ObjectTemplate::SetAccessor was removed). Use a regular getter instead.");
 		}
 
-		v8::Local<v8::Value> data = detail::external_data::set(isolate(), property_type(std::move(get), std::move(set)), &class_info_.callbacks);
-
-		auto getter_template = v8::FunctionTemplate::New(isolate(),
-			&property_get_fn<property_type, GetClass>, data,
-			v8::Local<v8::Signature>(), 0,
-			v8::ConstructorBehavior::kThrow,
-			getter_effect);
+		auto getter_template = v8::FunctionTemplate::New(isolate(), &property_get_fn<property_type, GetClass>, data,
+			v8::Local<v8::Signature>(), 0, v8::ConstructorBehavior::kThrow, getter_effect);
 
 		v8::Local<v8::FunctionTemplate> setter_template;
 		if constexpr (!property_type::is_readonly)
@@ -915,26 +959,17 @@ public:
 				"Direct PropertyCallbackInfo setters are not supported on V8 12.9+ "
 				"(ObjectTemplate::SetAccessor was removed). Use a regular setter instead.");
 
-			setter_template = v8::FunctionTemplate::New(isolate(),
-				&property_set_fn<property_type, Setter, SetClass>, data,
-				v8::Local<v8::Signature>(), 0,
-				v8::ConstructorBehavior::kThrow,
-				v8::SideEffectType::kHasSideEffect);
+			setter_template = v8::FunctionTemplate::New(isolate(), &property_set_fn<property_type, SetClass>, data,
+				v8::Local<v8::Signature>(), 0, v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect);
 		}
 
-		v8::PropertyAttribute attrs = property_type::is_readonly ? v8::PropertyAttribute(v8::ReadOnly | v8::DontDelete) : v8::PropertyAttribute(v8::DontDelete);
-		class_info_.js_function_template()->PrototypeTemplate()->SetAccessorProperty(
-			v8_name, getter_template, setter_template, attrs);
+		v8::PropertyAttribute attrs =
+			property_type::is_readonly ? v8::PropertyAttribute(v8::ReadOnly | v8::DontDelete) : v8::PropertyAttribute(v8::DontDelete);
+		class_info_.js_function_template()->PrototypeTemplate()->SetAccessorProperty(v8_name, getter_template, setter_template, attrs);
 #else
 		v8::AccessorNameGetterCallback getter = property_type::template get<Traits>;
 		v8::AccessorNameSetterCallback setter = property_type::is_readonly ? nullptr : property_type::template set<Traits>;
-		v8::Local<v8::Value> data = detail::external_data::set(isolate(), property_type(std::move(get), std::move(set)), &class_info_.callbacks);
-		class_info_.js_function_template()->PrototypeTemplate()->SetAccessor(v8_name, getter, setter, data,
-#if V8_MAJOR_VERSION < 12 || (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION < 1)
-			v8::DEFAULT,
-#endif
-			v8::PropertyAttribute(v8::DontDelete),
-			getter_effect, v8::SideEffectType::kHasSideEffect);
+		detail::set_class_accessor(class_info_.js_function_template()->PrototypeTemplate(), v8_name, getter, setter, data, getter_effect);
 #endif
 		return *this;
 	}
@@ -948,48 +983,40 @@ public:
 
 	/// Set read-only class property with V8 Fast API getter
 	template<auto GetPtr>
-	class_& property(std::string_view name, fast_function<GetPtr>,
-		v8::SideEffectType getter_effect = v8::SideEffectType::kHasSideEffect)
+	class_& property(std::string_view name, fast_function<GetPtr>, v8::SideEffectType getter_effect = v8::SideEffectType::kHasSideEffect)
 	{
 		v8::HandleScope scope(isolate());
 
 		v8::Local<v8::Name> v8_name = v8pp::to_v8_name(isolate(), name);
-		auto getter_template = wrap_function_template<GetPtr, Traits>(
-			isolate(), fast_function<GetPtr>{}, getter_effect, &class_info_.callbacks);
+		auto getter_template =
+			wrap_function_template<GetPtr, Traits>(isolate(), fast_function<GetPtr>{}, getter_effect, &class_info_.callbacks);
 
 		class_info_.js_function_template()->PrototypeTemplate()->SetAccessorProperty(
-			v8_name, getter_template,
-			v8::Local<v8::FunctionTemplate>(),
-			v8::PropertyAttribute(v8::ReadOnly | v8::DontDelete));
+			v8_name, getter_template, v8::Local<v8::FunctionTemplate>(), v8::PropertyAttribute(v8::ReadOnly | v8::DontDelete));
 
 		return *this;
 	}
 
 	/// Set read/write class property with V8 Fast API getter and slow setter
 	template<auto GetPtr, typename SetFunction>
-	requires(!is_fast_function<std::decay_t<SetFunction>>::value &&
-		!std::same_as<std::decay_t<SetFunction>, v8::SideEffectType>)
+	requires(!is_fast_function<std::decay_t<SetFunction>>::value && !std::same_as<std::decay_t<SetFunction>, v8::SideEffectType>)
 	class_& property(std::string_view name, fast_function<GetPtr>, SetFunction&& set,
 		v8::SideEffectType getter_effect = v8::SideEffectType::kHasSideEffect)
 	{
 		using Setter = std::decay_t<SetFunction>;
-		static_assert(std::is_member_function_pointer_v<SetFunction> || detail::is_callable<Setter>::value, "SetFunction must be callable");
+		static_assert(std::is_member_function_pointer_v<Setter> || detail::callable<Setter>, "SetFunction must be callable");
 
 		v8::HandleScope scope(isolate());
 
 		v8::Local<v8::Name> v8_name = v8pp::to_v8_name(isolate(), name);
-		auto getter_template = wrap_function_template<GetPtr, Traits>(
-			isolate(), fast_function<GetPtr>{}, getter_effect, &class_info_.callbacks);
-		auto setter_template = v8::FunctionTemplate::New(isolate(),
-			&detail::forward_function<Traits, Setter>,
+		auto getter_template =
+			wrap_function_template<GetPtr, Traits>(isolate(), fast_function<GetPtr>{}, getter_effect, &class_info_.callbacks);
+		auto setter_template = v8::FunctionTemplate::New(isolate(), &detail::forward_function<Traits, Setter>,
 			detail::external_data::set(isolate(), Setter(std::forward<SetFunction>(set)), &class_info_.callbacks),
-			v8::Local<v8::Signature>(), 0,
-			v8::ConstructorBehavior::kThrow,
-			v8::SideEffectType::kHasSideEffect);
+			v8::Local<v8::Signature>(), 0, v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect);
 
 		class_info_.js_function_template()->PrototypeTemplate()->SetAccessorProperty(
-			v8_name, getter_template, setter_template,
-			v8::PropertyAttribute(v8::DontDelete));
+			v8_name, getter_template, setter_template, v8::PropertyAttribute(v8::DontDelete));
 
 		return *this;
 	}
@@ -1002,14 +1029,13 @@ public:
 		v8::HandleScope scope(isolate());
 
 		v8::Local<v8::Name> v8_name = v8pp::to_v8_name(isolate(), name);
-		auto getter_template = wrap_function_template<GetPtr, Traits>(
-			isolate(), fast_function<GetPtr>{}, getter_effect, &class_info_.callbacks);
+		auto getter_template =
+			wrap_function_template<GetPtr, Traits>(isolate(), fast_function<GetPtr>{}, getter_effect, &class_info_.callbacks);
 		auto setter_template = wrap_function_template<SetPtr, Traits>(
 			isolate(), fast_function<SetPtr>{}, v8::SideEffectType::kHasSideEffect, &class_info_.callbacks);
 
 		class_info_.js_function_template()->PrototypeTemplate()->SetAccessorProperty(
-			v8_name, getter_template, setter_template,
-			v8::PropertyAttribute(v8::DontDelete));
+			v8_name, getter_template, setter_template, v8::PropertyAttribute(v8::DontDelete));
 
 		return *this;
 	}
@@ -1018,20 +1044,22 @@ public:
 	template<typename GetFunction>
 	class_& const_property(std::string_view name, GetFunction&& get)
 	{
-		using Getter = typename std::conditional<
-			std::is_member_function_pointer<GetFunction>::value,
-			typename detail::function_traits<GetFunction>::template pointer_type<T>,
-			typename std::decay<GetFunction>::type>::type;
-
-		static_assert(std::is_member_function_pointer<GetFunction>::value || detail::is_callable<Getter>::value, "GetFunction must be callable");
-
-		v8::HandleScope scope(isolate());
-
-		// Store the native function for the constant property in object_registry
-		class_info_.const_properties.emplace(name, [get = std::move(get)](v8::Isolate* isolate, pointer_type obj)
+		using Getter = std::decay_t<GetFunction>;
+		static_assert(std::invocable<Getter const&, T&>, "GetFunction must be callable on a bound instance");
+		class_info_.const_properties.emplace(name,
+			[get = std::forward<GetFunction>(get), &registry = class_info_](v8::Isolate* isolate, pointer_type obj) -> v8::Local<v8::Value>
 			{
-				auto typed_obj = Traits::template static_pointer_cast<T>(obj);
-				return to_v8(isolate, ((*typed_obj).*get)()); });
+				// The registry is pinned by wrap_this or the inherited-property snapshot.
+				auto typed_obj = Traits::template static_pointer_cast<T>(std::move(obj));
+				detail::rethrow_scope errors(isolate);
+				decltype(auto) value = std::invoke(get, *typed_obj);
+				if (errors.caught.HasCaught() || registry.retired)
+				{
+					return {};
+				}
+				v8::Local<v8::Value> result = to_v8(isolate, std::forward<decltype(value)>(value));
+				return errors.caught.HasCaught() ? v8::Local<v8::Value>{} : result;
+			});
 		return *this;
 	}
 
@@ -1040,9 +1068,9 @@ public:
 	class_& const_(std::string_view name, Value const& value)
 	{
 		v8::HandleScope scope(isolate());
-
-		class_info_.js_function_template()->PrototypeTemplate()->Set(v8pp::to_v8_name(isolate(), name), to_v8(isolate(), value),
-			v8::PropertyAttribute(v8::ReadOnly | v8::DontDelete));
+		auto const converted = convert_constant(value);
+		class_info_.js_function_template()->PrototypeTemplate()->Set(
+			v8pp::to_v8_name(isolate(), name), converted, v8::PropertyAttribute(v8::ReadOnly | v8::DontDelete));
 		return *this;
 	}
 
@@ -1053,8 +1081,7 @@ public:
 		v8::HandleScope scope(iso);
 
 		class_info_.js_function_template()->PrototypeTemplate()->Set(
-			v8::Symbol::GetToStringTag(iso), v8pp::to_v8(iso, tag),
-			v8::PropertyAttribute(v8::ReadOnly | v8::DontEnum | v8::DontDelete));
+			v8::Symbol::GetToStringTag(iso), v8pp::to_v8(iso, tag), v8::PropertyAttribute(v8::ReadOnly | v8::DontEnum | v8::DontDelete));
 		return *this;
 	}
 
@@ -1064,10 +1091,10 @@ public:
 	template<typename Function>
 	class_& to_primitive(Function&& func)
 	{
-		constexpr bool is_mem_fun = std::is_member_function_pointer_v<Function>;
+		using F = std::decay_t<Function>;
+		constexpr bool is_mem_fun = std::is_member_function_pointer_v<F>;
 
-		static_assert(is_mem_fun || detail::is_callable<Function>::value,
-			"Function must be pointer to member function or callable object");
+		static_assert(is_mem_fun || detail::callable<F>, "Function must be pointer to member function or callable object");
 
 		v8::Isolate* iso = isolate();
 		v8::HandleScope scope(iso);
@@ -1075,24 +1102,21 @@ public:
 		v8::Local<v8::Data> wrapped_fun;
 		if constexpr (is_mem_fun)
 		{
-			using mem_func_type = typename detail::function_traits<Function>::template pointer_type<T>;
-			wrapped_fun = wrap_function_template<mem_func_type, Traits>(iso,
-				mem_func_type(std::forward<Function>(func)),
-				v8::SideEffectType::kHasNoSideEffect, &class_info_.callbacks);
+			using mem_func_type = typename detail::function_traits<F>::template pointer_type<T>;
+			wrapped_fun = wrap_function_template<mem_func_type, Traits>(
+				iso, mem_func_type(std::forward<Function>(func)), v8::SideEffectType::kHasNoSideEffect, &class_info_.callbacks);
 		}
 		else
 		{
 			using Invoker = detail::to_primitive_invoker<T, Traits, std::decay_t<Function>>;
-			v8::Local<v8::Value> data = detail::external_data::set(iso,
-				Invoker{ std::decay_t<Function>(std::forward<Function>(func)) }, &class_info_.callbacks);
-			wrapped_fun = v8::FunctionTemplate::New(iso, &Invoker::callback, data,
-				v8::Local<v8::Signature>(), 0, v8::ConstructorBehavior::kThrow,
-				v8::SideEffectType::kHasNoSideEffect);
+			v8::Local<v8::Value> data =
+				detail::external_data::set(iso, Invoker{ std::decay_t<Function>(std::forward<Function>(func)) }, &class_info_.callbacks);
+			wrapped_fun = v8::FunctionTemplate::New(iso, &Invoker::callback, data, v8::Local<v8::Signature>(), 0,
+				v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasNoSideEffect);
 		}
 
 		class_info_.js_function_template()->PrototypeTemplate()->Set(
-			v8::Symbol::GetToPrimitive(iso), wrapped_fun,
-			v8::PropertyAttribute(v8::DontEnum | v8::DontDelete));
+			v8::Symbol::GetToPrimitive(iso), wrapped_fun, v8::PropertyAttribute(v8::DontEnum | v8::DontDelete));
 		return *this;
 	}
 
@@ -1104,19 +1128,16 @@ public:
 		v8::Isolate* iso = isolate();
 		v8::HandleScope scope(iso);
 
-		using Factory = detail::iterator_factory<T, Traits,
-			std::decay_t<BeginFn>, std::decay_t<EndFn>>;
+		using Factory = detail::iterator_factory<T, Traits, std::decay_t<BeginFn>, std::decay_t<EndFn>>;
 
 		v8::Local<v8::Value> data = detail::external_data::set(iso,
-			Factory{ std::decay_t<BeginFn>(std::forward<BeginFn>(begin_fn)),
-				std::decay_t<EndFn>(std::forward<EndFn>(end_fn)) }, &class_info_.callbacks);
+			Factory{ std::decay_t<BeginFn>(std::forward<BeginFn>(begin_fn)), std::decay_t<EndFn>(std::forward<EndFn>(end_fn)) },
+			&class_info_.callbacks);
 
-		v8::Local<v8::FunctionTemplate> iter_tmpl = v8::FunctionTemplate::New(iso,
-			&Factory::iterator_callback, data);
+		v8::Local<v8::FunctionTemplate> iter_tmpl = v8::FunctionTemplate::New(iso, &Factory::iterator_callback, data);
 
 		class_info_.js_function_template()->PrototypeTemplate()->Set(
-			v8::Symbol::GetIterator(iso), iter_tmpl,
-			v8::PropertyAttribute(v8::DontEnum | v8::DontDelete));
+			v8::Symbol::GetIterator(iso), iter_tmpl, v8::PropertyAttribute(v8::DontEnum | v8::DontDelete));
 		return *this;
 	}
 
@@ -1128,9 +1149,10 @@ public:
 		v8::HandleScope scope(iso);
 		v8::Local<v8::Context> context = iso->GetCurrentContext();
 
-		class_info_.js_function_template()->GetFunction(context).ToLocalChecked()->DefineOwnProperty(context, v8pp::to_v8_name(iso, name), to_v8(iso, value),
-																					 v8::PropertyAttribute(v8::DontDelete | (readonly ? v8::ReadOnly : 0)))
-			.FromJust();
+		auto const constructor = detail::checked_local(class_info_.js_function_template()->GetFunction(context));
+		auto const converted = convert_constant(value);
+		detail::checked_property(constructor->DefineOwnProperty(
+			context, v8pp::to_v8_name(iso, name), converted, v8::PropertyAttribute(v8::DontDelete | (readonly ? v8::ReadOnly : 0))));
 		return *this;
 	}
 
@@ -1138,16 +1160,10 @@ public:
 	v8::Isolate* isolate() { return class_info_.isolate(); }
 
 	/// Template for native wrapper construction. Requires an active HandleScope.
-	v8::Local<v8::FunctionTemplate> class_function_template()
-	{
-		return class_info_.class_function_template();
-	}
+	v8::Local<v8::FunctionTemplate> class_function_template() { return class_info_.class_function_template(); }
 
 	/// Template for the JavaScript constructor. Requires an active HandleScope.
-	v8::Local<v8::FunctionTemplate> js_function_template()
-	{
-		return class_info_.js_function_template();
-	}
+	v8::Local<v8::FunctionTemplate> js_function_template() { return class_info_.js_function_template(); }
 
 	/// Create JavaScript object which references externally created C++ class.
 	/// It will not take ownership of the C++ pointer.
@@ -1175,9 +1191,9 @@ public:
 	/// Get wrapped object from V8 value, may return nullptr on fail.
 	static object_pointer_type unwrap_object(v8::Isolate* isolate, v8::Local<v8::Value> value)
 	{
+		v8::HandleScope scope(isolate);
 		detail::count_dispatch(&detail::dispatch_counts::expected_class_lookups);
-		return Traits::template static_pointer_cast<T>(
-			detail::classes::find<Traits>(isolate, detail::type_id<T>()).unwrap_object(value));
+		return Traits::template static_pointer_cast<T>(detail::classes::find<Traits>(isolate, detail::type_id<T>()).unwrap_object(value));
 	}
 
 	/// Create a wrapped C++ object and import it into JavaScript
@@ -1224,19 +1240,28 @@ public:
 	}
 
 	/// Destroy all wrapped C++ objects of this class
-	static void destroy_objects(v8::Isolate* isolate)
-	{
-		detail::classes::find<Traits>(isolate, detail::type_id<T>()).remove_objects();
-	}
+	static void destroy_objects(v8::Isolate* isolate) { detail::classes::find<Traits>(isolate, detail::type_id<T>()).remove_objects(); }
 
 	/// Destroy all wrapped C++ objects and this binding class_
-	static void destroy(v8::Isolate* isolate)
-	{
-		detail::classes::remove<Traits>(isolate, detail::type_id<T>());
-	}
+	static void destroy(v8::Isolate* isolate) { detail::classes::remove<Traits>(isolate, detail::type_id<T>()); }
 
 private:
-	template<typename, typename> friend struct convert;
+	template<typename, typename>
+	friend struct convert;
+
+	template<typename Value>
+	v8::Local<v8::Value> convert_constant(Value const& value)
+	{
+		// A user converter can retire this class before the property is published.
+		auto registry = class_info_.shared_from_this();
+		detail::rethrow_scope errors(isolate());
+		auto const converted = to_v8(isolate(), value);
+		if (errors.caught.HasCaught() || registry->retired || converted.IsEmpty())
+		{
+			throw std::runtime_error("native class was retired or property conversion failed");
+		}
+		return converted;
+	}
 
 	static v8::Local<v8::Object> find_object_by_id(v8::Isolate* isolate, object_id const& id)
 	{
@@ -1244,30 +1269,31 @@ private:
 		return detail::classes::find<Traits>(isolate, detail::type_id<T>()).find_v8_object_by_id(id);
 	}
 
-	template<typename Function>
-	class_& function_impl(std::string_view name, Function&& func,
-		v8::SideEffectType side_effect, v8::PropertyAttribute attr)
+	template<typename Function, typename... Defaults>
+	class_& function_impl(
+		std::string_view name, Function&& func, v8::SideEffectType side_effect, v8::PropertyAttribute attr, Defaults&&... defaults)
 	{
-		constexpr bool is_mem_fun = std::is_member_function_pointer_v<Function>;
+		using F = std::decay_t<Function>;
+		constexpr bool is_mem_fun = std::is_member_function_pointer_v<F>;
 
-		static_assert(is_mem_fun || detail::is_callable<Function>::value,
-			"Function must be pointer to member function or callable object");
+		static_assert(is_mem_fun || detail::callable<F>, "Function must be pointer to member function or callable object");
 
-		v8::HandleScope scope(isolate());
+		auto* iso = isolate();
+		v8::HandleScope scope(iso);
 
-		v8::Local<v8::Name> v8_name = v8pp::to_v8_name(isolate(), name);
+		auto v8_name = v8pp::to_v8_name(iso, name);
 		v8::Local<v8::Data> wrapped_fun;
 
 		if constexpr (is_mem_fun)
 		{
-			using mem_func_type = typename detail::function_traits<Function>::template pointer_type<T>;
-			wrapped_fun = wrap_function_template<mem_func_type, Traits>(isolate(),
-				mem_func_type(std::forward<Function>(func)), side_effect, &class_info_.callbacks);
+			using member_type = detail::class_callable<T, F>;
+			wrapped_fun = wrap_function_template<member_type, Traits>(
+				iso, member_type(std::forward<Function>(func)), std::forward<Defaults>(defaults)..., side_effect, &class_info_.callbacks);
 		}
 		else
 		{
-			wrapped_fun = wrap_function_template<Function, Traits>(isolate(),
-				std::forward<Function>(func), side_effect, &class_info_.callbacks);
+			wrapped_fun = wrap_function_template<Function, Traits>(
+				iso, std::forward<Function>(func), std::forward<Defaults>(defaults)..., side_effect, &class_info_.callbacks);
 		}
 
 		v8::Local<v8::FunctionTemplate> js_func = class_info_.js_function_template();
@@ -1280,44 +1306,8 @@ private:
 		return *this;
 	}
 
-	template<typename Function, typename... Defs>
-	class_& function_impl(std::string_view name, Function&& func,
-		v8pp::defaults<Defs...> defs, v8::SideEffectType side_effect, v8::PropertyAttribute attr)
-	{
-		constexpr bool is_mem_fun = std::is_member_function_pointer_v<Function>;
-
-		static_assert(is_mem_fun || detail::is_callable<Function>::value,
-			"Function must be pointer to member function or callable object");
-
-		v8::HandleScope scope(isolate());
-
-		v8::Local<v8::Name> v8_name = v8pp::to_v8_name(isolate(), name);
-		v8::Local<v8::Data> wrapped_fun;
-
-		if constexpr (is_mem_fun)
-		{
-			using mem_func_type = typename detail::function_traits<Function>::template pointer_type<T>;
-			wrapped_fun = wrap_function_template<mem_func_type, Traits>(isolate(),
-				mem_func_type(std::forward<Function>(func)), std::move(defs), side_effect, &class_info_.callbacks);
-		}
-		else
-		{
-			wrapped_fun = wrap_function_template<Function, Traits>(isolate(),
-				std::forward<Function>(func), std::move(defs), side_effect, &class_info_.callbacks);
-		}
-
-		v8::Local<v8::FunctionTemplate> js_func = class_info_.js_function_template();
-		js_func->PrototypeTemplate()->Set(v8_name, wrapped_fun, attr);
-		if constexpr (!is_mem_fun)
-		{
-			js_func->Set(v8_name, wrapped_fun, attr);
-		}
-		return *this;
-	}
-
 	template<typename Attribute>
-	static void member_get(v8::Local<v8::Name>,
-		v8::PropertyCallbackInfo<v8::Value> const& info)
+	static void member_get(v8::Local<v8::Name>, v8::PropertyCallbackInfo<v8::Value> const& info)
 	{
 		v8::Isolate* isolate = info.GetIsolate();
 
@@ -1326,25 +1316,48 @@ private:
 		{
 			detail::native_dispatch_scope dispatch(isolate);
 			detail::external_data::pin callback(info.Data());
-			auto self = unwrap_object(isolate, detail::property_receiver(info));
+			auto* self = detail::borrow_receiver<T, Traits>(isolate, detail::property_receiver(info));
 			if (!self)
 			{
 				throw std::runtime_error("accessing member on non-existent C++ object");
 			}
 			Attribute attr = callback.get<Attribute>();
-			detail::external_data::result_scope conversion(callback);
-			info.GetReturnValue().Set(to_v8(isolate, (*self).*attr));
+			detail::set_callback_result(callback, info.GetReturnValue(), (*self).*attr);
 		}
 		catch (std::exception const& ex)
 		{
-			if (!try_catch.HasCaught()) throw_ex(isolate, ex.what());
+			if (!try_catch.HasCaught())
+			{
+				throw_ex(isolate, ex.what());
+			}
 		}
-		if (try_catch.HasCaught()) try_catch.ReThrow();
+		catch (...)
+		{
+			detail::throw_unknown_exception(isolate, try_catch);
+		}
+		if (try_catch.HasCaught())
+		{
+			try_catch.ReThrow();
+		}
 	}
 
 	template<typename Attribute>
-	static void member_set(v8::Local<v8::Name>, v8::Local<v8::Value> value,
-		v8::PropertyCallbackInfo<void> const& info)
+	static void assign_member(v8::Local<v8::Object> receiver, v8::Local<v8::Value> value, detail::conversion_guard guard)
+	{
+		auto* isolate = guard.callback.isolate();
+		auto* self = detail::borrow_receiver<T, Traits>(isolate, receiver, &guard.wrapper);
+		if (!self)
+		{
+			throw std::runtime_error("setting member on non-existent C++ object");
+		}
+		using attr_type = typename detail::function_traits<Attribute>::return_type;
+		decltype(auto) converted = v8pp::from_v8<attr_type>(isolate, value);
+		guard.check<T, Traits>();
+		(*self).*guard.callback.get<Attribute>() = std::forward<decltype(converted)>(converted);
+	}
+
+	template<typename Attribute>
+	static void member_set(v8::Local<v8::Name>, v8::Local<v8::Value> value, v8::PropertyCallbackInfo<void> const& info)
 	{
 		v8::Isolate* isolate = info.GetIsolate();
 
@@ -1353,21 +1366,23 @@ private:
 		{
 			detail::native_dispatch_scope dispatch(isolate);
 			detail::external_data::pin callback(info.Data());
-			auto self = unwrap_object(isolate, detail::property_receiver(info));
-			if (!self)
-			{
-				throw std::runtime_error("setting member on non-existent C++ object");
-			}
-			Attribute ptr = callback.get<Attribute>();
-			using attr_type = typename detail::function_traits<Attribute>::return_type;
-			(*self).*ptr = v8pp::from_v8<attr_type>(isolate, value);
+			assign_member<Attribute>(detail::property_receiver(info), value, { callback, try_catch });
 		}
 		catch (std::exception const& ex)
 		{
-			if (!try_catch.HasCaught()) throw_ex(isolate, ex.what());
-			// TODO: info.GetReturnValue().Set(false);
+			if (!try_catch.HasCaught())
+			{
+				throw_ex(isolate, ex.what());
+			}
 		}
-		if (try_catch.HasCaught()) try_catch.ReThrow();
+		catch (...)
+		{
+			detail::throw_unknown_exception(isolate, try_catch);
+		}
+		if (try_catch.HasCaught())
+		{
+			try_catch.ReThrow();
+		}
 	}
 
 #if V8_MAJOR_VERSION > 12 || (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION >= 9)
@@ -1383,20 +1398,29 @@ private:
 		{
 			detail::native_dispatch_scope dispatch(isolate);
 			detail::external_data::pin callback(args.Data());
-			auto self = unwrap_object(isolate, args.This());
+			auto* self = detail::borrow_receiver<T, Traits>(isolate, args.This());
 			if (!self)
 			{
 				throw std::runtime_error("accessing member on non-existent C++ object");
 			}
 			Attribute attr = callback.get<Attribute>();
-			detail::external_data::result_scope conversion(callback);
-			args.GetReturnValue().Set(to_v8(isolate, (*self).*attr));
+			detail::set_callback_result(callback, args.GetReturnValue(), (*self).*attr);
 		}
 		catch (std::exception const& ex)
 		{
-			if (!try_catch.HasCaught()) throw_ex(isolate, ex.what());
+			if (!try_catch.HasCaught())
+			{
+				throw_ex(isolate, ex.what());
+			}
 		}
-		if (try_catch.HasCaught()) try_catch.ReThrow();
+		catch (...)
+		{
+			detail::throw_unknown_exception(isolate, try_catch);
+		}
+		if (try_catch.HasCaught())
+		{
+			try_catch.ReThrow();
+		}
 	}
 
 	/// FunctionCallback-signature adapter for member variable setter.
@@ -1411,20 +1435,23 @@ private:
 		{
 			detail::native_dispatch_scope dispatch(isolate);
 			detail::external_data::pin callback(args.Data());
-			auto self = unwrap_object(isolate, args.This());
-			if (!self)
-			{
-				throw std::runtime_error("setting member on non-existent C++ object");
-			}
-			Attribute ptr = callback.get<Attribute>();
-			using attr_type = typename detail::function_traits<Attribute>::return_type;
-			(*self).*ptr = v8pp::from_v8<attr_type>(isolate, args[0]);
+			assign_member<Attribute>(args.This(), args[0], { callback, try_catch });
 		}
 		catch (std::exception const& ex)
 		{
-			if (!try_catch.HasCaught()) throw_ex(isolate, ex.what());
+			if (!try_catch.HasCaught())
+			{
+				throw_ex(isolate, ex.what());
+			}
 		}
-		if (try_catch.HasCaught()) try_catch.ReThrow();
+		catch (...)
+		{
+			detail::throw_unknown_exception(isolate, try_catch);
+		}
+		if (try_catch.HasCaught())
+		{
+			try_catch.ReThrow();
+		}
 	}
 
 	/// FunctionCallback adapter for property getter (V8 12.9+).
@@ -1446,8 +1473,7 @@ private:
 			{
 				if (!try_catch.HasCaught())
 				{
-					detail::external_data::result_scope conversion(callback);
-					args.GetReturnValue().Set(to_v8(isolate, result));
+					detail::set_callback_result(callback, args.GetReturnValue(), result);
 				}
 			};
 
@@ -1465,7 +1491,7 @@ private:
 			}
 			else
 			{
-				auto obj = class_<GetClass, Traits>::unwrap_object(isolate, args.This());
+				auto* obj = detail::borrow_receiver<GetClass, Traits>(isolate, args.This());
 				if (!obj)
 				{
 					throw std::runtime_error("accessing property on non-existent C++ object");
@@ -1483,15 +1509,25 @@ private:
 		}
 		catch (std::exception const& ex)
 		{
-			if (!try_catch.HasCaught()) throw_ex(isolate, ex.what());
+			if (!try_catch.HasCaught())
+			{
+				throw_ex(isolate, ex.what());
+			}
 		}
-		if (try_catch.HasCaught()) try_catch.ReThrow();
+		catch (...)
+		{
+			detail::throw_unknown_exception(isolate, try_catch);
+		}
+		if (try_catch.HasCaught())
+		{
+			try_catch.ReThrow();
+		}
 	}
 
 	/// FunctionCallback adapter for property setter (V8 12.9+).
 	/// Handles all setter types: member functions, free functions with object,
 	/// and isolate-aware setters.
-	template<typename Property, typename Set, typename SetClass>
+	template<typename Property, typename SetClass>
 	static void property_set_fn(v8::FunctionCallbackInfo<v8::Value> const& args)
 	{
 		v8::Isolate* isolate = args.GetIsolate();
@@ -1501,48 +1537,24 @@ private:
 		{
 			detail::native_dispatch_scope dispatch(isolate);
 			detail::external_data::pin callback(args.Data());
-			auto&& prop = callback.get<Property>();
-			v8::Local<v8::Value> value = args[0];
-
-			if constexpr (std::same_as<SetClass, detail::none>)
-			{
-				constexpr size_t offset = 0;
-				if constexpr (detail::is_isolate_setter<Set, offset>)
-				{
-					using value_type = typename detail::call_from_v8_traits<Set>::template arg_type<1 + offset>;
-					std::invoke(prop.setter, isolate, v8pp::from_v8<value_type>(isolate, value));
-				}
-				else if constexpr (detail::is_setter<Set, offset>)
-				{
-					using value_type = typename detail::call_from_v8_traits<Set>::template arg_type<0 + offset>;
-					std::invoke(prop.setter, v8pp::from_v8<value_type>(isolate, value));
-				}
-			}
-			else
-			{
-				auto obj = class_<SetClass, Traits>::unwrap_object(isolate, args.This());
-				if (!obj)
-				{
-					throw std::runtime_error("setting property on non-existent C++ object");
-				}
-				constexpr size_t offset = std::is_member_function_pointer_v<Set> ? 0 : 1;
-				if constexpr (detail::is_isolate_setter<Set, offset>)
-				{
-					using value_type = typename detail::call_from_v8_traits<Set>::template arg_type<1 + offset>;
-					std::invoke(prop.setter, *obj, isolate, v8pp::from_v8<value_type>(isolate, value));
-				}
-				else if constexpr (detail::is_setter<Set, offset>)
-				{
-					using value_type = typename detail::call_from_v8_traits<Set>::template arg_type<0 + offset>;
-					std::invoke(prop.setter, *obj, v8pp::from_v8<value_type>(isolate, value));
-				}
-			}
+			auto& prop = callback.get<Property>();
+			detail::set_typed_property<SetClass, Traits>(prop.setter, args.This(), args[0], { callback, try_catch });
 		}
 		catch (std::exception const& ex)
 		{
-			if (!try_catch.HasCaught()) throw_ex(isolate, ex.what());
+			if (!try_catch.HasCaught())
+			{
+				throw_ex(isolate, ex.what());
+			}
 		}
-		if (try_catch.HasCaught()) try_catch.ReThrow();
+		catch (...)
+		{
+			detail::throw_unknown_exception(isolate, try_catch);
+		}
+		if (try_catch.HasCaught())
+		{
+			try_catch.ReThrow();
+		}
 	}
 #endif
 };
@@ -1556,8 +1568,7 @@ void cleanup(v8::Isolate* isolate);
 
 /// Release bindings in an entered context before disposing the isolate.
 /// Keep the returned plugin images through disposal of the isolate and its C++ heap.
-std::vector<std::shared_ptr<void>> dispose_bindings(v8::Isolate* isolate,
-	std::exception_ptr* deferred_error = nullptr);
+std::vector<std::shared_ptr<void>> dispose_bindings(v8::Isolate* isolate, std::exception_ptr* deferred_error = nullptr);
 
 } // namespace v8pp
 

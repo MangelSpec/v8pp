@@ -1,10 +1,22 @@
 #pragma once
 
+#include <cstddef>
+#include <exception>
+#include <functional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 
 #include "v8pp/call_from_v8.hpp"
 #include "v8pp/function.hpp"
+#include "v8pp/native_dispatch.hpp"
+#include "v8pp/ptr_traits.hpp"
+#include "v8pp/throw_ex.hpp"
+#include "v8pp/utility.hpp"
+#include "v8pp/v8_compat.hpp"
 
 namespace v8pp {
 
@@ -89,207 +101,110 @@ struct overload_arg_range<overload_entry<F, defaults<Defs...>>>
 template<typename ArgType, typename Traits>
 bool arg_type_matches(v8::Isolate* isolate, v8::Local<v8::Value> value)
 {
-	using T = std::remove_cv_t<std::remove_reference_t<ArgType>>;
-	using U = std::remove_pointer_t<T>;
-	using converter = typename std::conditional_t<
-		is_wrapped_class<std::remove_cv_t<U>>::value,
-		std::conditional_t<std::is_pointer_v<T>,
-			typename Traits::template convert_ptr<U>,
-			typename Traits::template convert_ref<U>>,
-		convert<std::remove_cv_t<T>>>;
-	if constexpr (is_wrapped_class<std::remove_cv_t<U>>::value)
+	using T = std::remove_cvref_t<ArgType>;
+	using U = std::remove_cv_t<std::remove_pointer_t<T>>;
+	if constexpr (is_wrapped_class<U>::value)
 	{
-		return !value.IsEmpty() && value->IsObject() &&
-			class_<std::remove_cv_t<U>, Traits>::unwrap_object(isolate, value) != nullptr;
+		return !value.IsEmpty() && value->IsObject() && class_<U, Traits>::unwrap_object(isolate, value) != nullptr;
 	}
 	else if constexpr (is_shared_ptr<T>::value)
 	{
 		using element_type = std::remove_cv_t<typename T::element_type>;
-		return !value.IsEmpty() && value->IsObject() &&
-			class_<element_type, shared_ptr_traits>::unwrap_object(isolate, value) != nullptr;
+		return !value.IsEmpty() && value->IsObject() && class_<element_type, shared_ptr_traits>::unwrap_object(isolate, value) != nullptr;
 	}
 	else
 	{
-		return converter::is_valid(isolate, value);
+		return convert<T>::is_valid(isolate, value);
 	}
 }
 
 /// Check provided JS args against a function's expected types.
 /// Uses compile-time index sequence for all possible args, skips unprovided ones at runtime.
 template<typename F, typename Traits, size_t Offset, size_t DefaultsStart, size_t... Indices>
-bool check_arg_types(v8::Isolate* isolate, v8::FunctionCallbackInfo<v8::Value> const& args,
-	size_t provided_count, std::index_sequence<Indices...>)
+bool check_arg_types(
+	auto const& check, v8::FunctionCallbackInfo<v8::Value> const& args, size_t provided_count, std::index_sequence<Indices...>)
 {
 	using traits = call_from_v8_traits<F, Offset>;
-	// Only validate args that were actually provided by JS
-	return ((Indices >= provided_count || (Indices >= DefaultsStart && args[Indices]->IsUndefined()) ||
-				arg_type_matches<typename traits::template arg_type<Indices + Offset>, Traits>(
-					isolate, args[Indices])) &&
-		...);
+	auto matches = [&]<size_t Index>()
+	{
+		if (Index >= provided_count || (Index >= DefaultsStart && args[Index]->IsUndefined()))
+		{
+			return true;
+		}
+		// A user-defined is_valid may return false after a throwing property trap.
+		bool const valid = arg_type_matches<typename traits::template arg_type<Index + Offset>, Traits>(args.GetIsolate(), args[Index]);
+		check();
+		return valid;
+	};
+	return (matches.template operator()<Indices>() && ...);
 }
 
 /// Check if JS args match a function's expected types (arity already validated)
 template<typename F, typename Traits, size_t NumDefaults = 0>
-bool overload_types_match(v8::Isolate* isolate, v8::FunctionCallbackInfo<v8::Value> const& args,
-	size_t arg_count)
+bool overload_types_match(auto const& check, v8::FunctionCallbackInfo<v8::Value> const& args, size_t arg_count)
 {
 	constexpr size_t offset = is_first_arg_isolate<F> ? 1 : 0;
 	using traits = call_from_v8_traits<F, offset>;
 
-	if (arg_count == 0)
+	if constexpr (traits::arg_count == 0)
+	{
 		return true;
-
-	return check_arg_types<F, Traits, offset, traits::arg_count - NumDefaults>(isolate, args, arg_count,
-		std::make_index_sequence<traits::arg_count>{});
-}
-
-/// Try to invoke one overload entry (no defaults). Returns true on success.
-template<typename Traits, typename F>
-bool try_invoke_entry(overload_entry<F, void>& entry,
-	v8::FunctionCallbackInfo<v8::Value> const& args, v8::TryCatch& caught,
-	external_data::pin const& callback)
-{
-	using FTraits = function_traits<F>;
-	v8::Isolate* isolate = args.GetIsolate();
-	// Copy func — entry is const& so entry.func is const, but call_from_v8
-	// needs a non-const-qualified type for function_traits to work
-	F& func = entry.func;
-
-	if constexpr (std::is_member_function_pointer_v<F>)
-	{
-		using class_type = std::decay_t<typename FTraits::class_type>;
-		auto obj = class_<class_type, Traits>::unwrap_object(isolate, args.This());
-		if (!obj) return false;
-
-		if constexpr (std::same_as<typename FTraits::return_type, void>)
-		{
-			call_from_v8<Traits, true>(std::move(func), args, *obj);
-		}
-		else
-		{
-			using return_type = typename FTraits::return_type;
-			using converter = typename call_from_v8_traits<F>::template arg_converter<return_type, Traits>;
-			decltype(auto) result = call_from_v8<Traits, true>(std::move(func), args, *obj);
-			if (!caught.HasCaught())
-			{
-				external_data::result_scope conversion(callback);
-				args.GetReturnValue().Set(converter::to_v8(isolate, std::forward<decltype(result)>(result)));
-			}
-		}
 	}
 	else
 	{
-		if constexpr (std::same_as<typename FTraits::return_type, void>)
-		{
-			call_from_v8<Traits, true>(std::move(func), args);
-		}
-		else
-		{
-			using return_type = typename FTraits::return_type;
-			using converter = typename call_from_v8_traits<F>::template arg_converter<return_type, Traits>;
-			decltype(auto) result = call_from_v8<Traits, true>(std::move(func), args);
-			if (!caught.HasCaught())
-			{
-				external_data::result_scope conversion(callback);
-				args.GetReturnValue().Set(converter::to_v8(isolate, std::forward<decltype(result)>(result)));
-			}
-		}
+		return arg_count == 0 ||
+			check_arg_types<F, Traits, offset, traits::arg_count - NumDefaults>(
+				check, args, arg_count, std::make_index_sequence<traits::arg_count>{});
 	}
-	return true;
 }
 
-/// Try to invoke one overload entry (with defaults). Returns true on success.
-template<typename Traits, typename F, typename... Defs>
-bool try_invoke_entry(overload_entry<F, defaults<Defs...>>& entry,
-	v8::FunctionCallbackInfo<v8::Value> const& args, v8::TryCatch& caught,
-	external_data::pin const& callback)
+// Constructor results belong to the registration transaction. Check the
+// conversion before calling the factory, then let wrap_object publish or undo it.
+template<typename F>
+struct checked_factory
 {
-	using FTraits = function_traits<F>;
-	v8::Isolate* isolate = args.GetIsolate();
-	F& func = entry.func;
+	F& func;
+	conversion_guard const& guard;
 
-	if constexpr (std::is_member_function_pointer_v<F>)
+	void check_conversion() const { guard.callback.check_conversion(guard.caught); }
+
+	template<typename... Args>
+	decltype(auto) operator()(Args&&... args) const
 	{
-		using class_type = std::decay_t<typename FTraits::class_type>;
-		auto obj = class_<class_type, Traits>::unwrap_object(isolate, args.This());
-		if (!obj) return false;
-
-		if constexpr (std::same_as<typename FTraits::return_type, void>)
-		{
-			call_from_v8<Traits, true>(std::move(func), args, entry.defs, *obj);
-		}
-		else
-		{
-			using return_type = typename FTraits::return_type;
-			using converter = typename call_from_v8_traits<F>::template arg_converter<return_type, Traits>;
-			decltype(auto) result = call_from_v8<Traits, true>(std::move(func), args, entry.defs, *obj);
-			if (!caught.HasCaught())
-			{
-				external_data::result_scope conversion(callback);
-				args.GetReturnValue().Set(converter::to_v8(isolate, std::forward<decltype(result)>(result)));
-			}
-		}
+		check_conversion();
+		return std::invoke(func, std::forward<Args>(args)...);
 	}
-	else
-	{
-		if constexpr (std::same_as<typename FTraits::return_type, void>)
-		{
-			call_from_v8<Traits, true>(std::move(func), args, entry.defs);
-		}
-		else
-		{
-			using return_type = typename FTraits::return_type;
-			using converter = typename call_from_v8_traits<F>::template arg_converter<return_type, Traits>;
-			decltype(auto) result = call_from_v8<Traits, true>(std::move(func), args, entry.defs);
-			if (!caught.HasCaught())
-			{
-				external_data::result_scope conversion(callback);
-				args.GetReturnValue().Set(converter::to_v8(isolate, std::forward<decltype(result)>(result)));
-			}
-		}
-	}
-	return true;
-}
-
-/// Call a constructor factory entry (no defaults), returning the constructed object.
-/// Factory must be a free function or callable, not a member function pointer.
-template<typename Traits, typename F>
-auto call_ctor_entry(overload_entry<F, void>& entry,
-	v8::FunctionCallbackInfo<v8::Value> const& args)
-{
-	static_assert(!std::is_member_function_pointer_v<F>,
-		"Constructor factory must be a free function or callable, not a member function pointer");
-	F& func = entry.func;
-	return call_from_v8<Traits, true>(std::move(func), args);
-}
-
-/// Call a constructor factory entry (with defaults), returning the constructed object.
-template<typename Traits, typename F, typename... Defs>
-auto call_ctor_entry(overload_entry<F, defaults<Defs...>>& entry,
-	v8::FunctionCallbackInfo<v8::Value> const& args)
-{
-	static_assert(!std::is_member_function_pointer_v<F>,
-		"Constructor factory must be a free function or callable, not a member function pointer");
-	F& func = entry.func;
-	return call_from_v8<Traits, true>(std::move(func), args, entry.defs);
-}
-
-/// Get the function type from an overload_entry
-template<typename Entry>
-struct entry_func_type;
-
-template<typename F, typename D>
-struct entry_func_type<overload_entry<F, D>>
-{
-	using type = F;
 };
+
+template<typename F, size_t Offset>
+struct call_from_v8_traits<checked_factory<F>, Offset> : call_from_v8_traits<F, Offset>
+{
+};
+
+template<typename Traits, typename F, typename Defaults>
+auto call_ctor_entry(overload_entry<F, Defaults>& entry, v8::FunctionCallbackInfo<v8::Value> const& args, conversion_guard const& guard)
+{
+	static_assert(
+		!std::is_member_function_pointer_v<F>, "Constructor factory must be a free function or callable, not a member function pointer");
+	if constexpr (std::is_void_v<Defaults>)
+	{
+		return call_from_v8<Traits, true>(checked_factory{ entry.func, guard }, args);
+	}
+	else
+	{
+		return call_from_v8<Traits, true>(checked_factory{ entry.func, guard }, args, entry.defs);
+	}
+}
 
 /// Holds a set of overload entries
 template<typename... Entries>
 struct overload_set
 {
+	static constexpr bool has_members = (std::is_member_function_pointer_v<decltype(Entries::func)> || ...);
 	std::tuple<Entries...> entries;
 };
+
+v8::Local<v8::Object> overload_receiver(v8::Isolate* isolate, v8::Local<v8::Object> receiver);
 
 /// V8 callback that dispatches to the matching overload (first-match-wins)
 template<typename Traits, typename OverloadSet>
@@ -304,43 +219,64 @@ void forward_overloaded_function(v8::FunctionCallbackInfo<v8::Value> const& args
 		external_data::pin callback(args.Data());
 		auto& set = callback.get<OverloadSet>();
 		size_t const arg_count = args.Length();
-
-		bool matched = false;
-		std::string errors;
-
-		std::apply([&](auto&... entries)
-			{
-		// Fold: short-circuit on first match via (matched || try_one())
-		((matched || [&]
+		conversion_guard guard{ callback, try_catch };
+		if constexpr (OverloadSet::has_members)
 		{
-			using Entry = std::decay_t<decltype(entries)>;
-			using F = typename entry_func_type<Entry>::type;
+			// Even a rejected probe can change a delegate's prototype before a later member matches.
+			guard.wrapper = overload_receiver(isolate, args.This());
+		}
+		auto check = [&]
+		{
+			callback.check_conversion(try_catch);
+			if constexpr (OverloadSet::has_members)
+			{
+				if (!guard.wrapper.IsEmpty() && guard.retirements != callback.retirements() &&
+					overload_receiver(isolate, guard.wrapper).IsEmpty())
+				{
+					throw std::runtime_error("native receiver was retired during overload selection");
+				}
+			}
+		};
 
-			// Arity check
-			constexpr size_t min = overload_arg_range<Entry>::min_args;
-			constexpr size_t max = overload_arg_range<Entry>::max_args;
-			if (arg_count < min || arg_count > max)
+		std::string errors;
+		auto try_entry = [&]<typename F, typename Defaults>(overload_entry<F, Defaults>& entry)
+		{
+			using range = overload_arg_range<overload_entry<F, Defaults>>;
+			if (arg_count < range::min_args || arg_count > range::max_args ||
+				!overload_types_match<F, Traits, range::num_defaults>(check, args, arg_count))
+			{
 				return false;
+			}
 
-			// Type check
-			if (arg_count > 0 && !overload_types_match<F, Traits, overload_arg_range<Entry>::num_defaults>(isolate, args, arg_count))
-				return false;
-
-			// Try invoking
 			try
 			{
-				matched = try_invoke_entry<Traits>(entries, args, try_catch, callback);
-				return matched;
+				return invoke_function<Traits, F, true>(args, guard, entry.func,
+					[&](auto adapted, auto&... objects)
+					{
+						if constexpr (std::is_void_v<Defaults>)
+						{
+							call_from_v8<Traits, true>(std::move(adapted), args, objects...);
+						}
+						else
+						{
+							call_from_v8<Traits, true>(std::move(adapted), args, entry.defs, objects...);
+						}
+					});
 			}
 			catch (argument_conversion_error const& ex)
 			{
-				if (try_catch.HasCaught()) throw;
-				if (!errors.empty()) errors += "; ";
+				// Only a conversion mismatch permits fallback. Preserve script exceptions.
+				check();
+				if (!errors.empty())
+				{
+					errors += "; ";
+				}
 				errors += ex.what();
 				return false;
 			}
-		}()), ...); }, set.entries);
+		};
 
+		bool const matched = std::apply([&](auto&... entries) { return (try_entry(entries) || ...); }, set.entries);
 		if (!matched)
 		{
 			std::string msg = "No matching overload for " + std::to_string(arg_count) + " argument(s)";
@@ -353,9 +289,19 @@ void forward_overloaded_function(v8::FunctionCallbackInfo<v8::Value> const& args
 	}
 	catch (std::exception const& ex)
 	{
-		if (!try_catch.HasCaught()) throw_ex(isolate, ex.what());
+		if (!try_catch.HasCaught())
+		{
+			throw_ex(isolate, ex.what());
+		}
 	}
-	if (try_catch.HasCaught()) try_catch.ReThrow();
+	catch (...)
+	{
+		throw_unknown_exception(isolate, try_catch);
+	}
+	if (try_catch.HasCaught())
+	{
+		try_catch.ReThrow();
+	}
 }
 
 /// Helper: wrap a plain callable into overload_entry<F, void>
@@ -377,12 +323,8 @@ v8::Local<v8::FunctionTemplate> wrap_class_overload_template(v8::Isolate* isolat
 {
 	using Set = overload_set<decltype(make_overload_entry(std::forward<Funcs>(funcs)))...>;
 	Set set{ std::make_tuple(make_overload_entry(std::forward<Funcs>(funcs))...) };
-	return v8::FunctionTemplate::New(isolate,
-		&forward_overloaded_function<Traits, Set>,
-		external_data::set(isolate, std::move(set), owner),
-		v8::Local<v8::Signature>(), 0,
-		v8::ConstructorBehavior::kAllow,
-		v8::SideEffectType::kHasSideEffect);
+	return v8::FunctionTemplate::New(isolate, &forward_overloaded_function<Traits, Set>, external_data::set(isolate, std::move(set), owner),
+		v8::Local<v8::Signature>(), 0, v8::ConstructorBehavior::kAllow, v8::SideEffectType::kHasSideEffect);
 }
 
 } // namespace v8pp::detail
@@ -403,11 +345,8 @@ v8::Local<v8::Function> wrap_overload(v8::Isolate* isolate, std::string_view nam
 	using Set = detail::overload_set<decltype(detail::make_overload_entry(std::forward<Funcs>(funcs)))...>;
 	Set set{ std::make_tuple(detail::make_overload_entry(std::forward<Funcs>(funcs))...) };
 	v8::Local<v8::Function> fn;
-	if (!v8::Function::New(isolate->GetCurrentContext(),
-			&detail::forward_overloaded_function<Traits, Set>,
-			detail::external_data::set(isolate, std::move(set)),
-			0, v8::ConstructorBehavior::kAllow,
-			v8::SideEffectType::kHasSideEffect)
+	if (!v8::Function::New(isolate->GetCurrentContext(), &detail::forward_overloaded_function<Traits, Set>,
+			detail::external_data::set(isolate, std::move(set)), 0, v8::ConstructorBehavior::kAllow, v8::SideEffectType::kHasSideEffect)
 			.ToLocal(&fn))
 	{
 		return {};

@@ -18,8 +18,9 @@ struct GCObj
 	static std::atomic<int> instance_count;
 	int value;
 
-	explicit GCObj(int v = 0)
-		: value(v) { ++instance_count; }
+	explicit GCObj(int v = 0) : value(v) { ++instance_count; }
+	GCObj(GCObj const&) = delete;
+	GCObj& operator=(GCObj const&) = delete;
 	~GCObj() { --instance_count; }
 
 	int get() const { return value; }
@@ -32,8 +33,9 @@ struct GCBase
 	static std::atomic<int> base_count;
 	int x;
 
-	explicit GCBase(int v = 0)
-		: x(v) { ++base_count; }
+	explicit GCBase(int v = 0) : x(v) { ++base_count; }
+	GCBase(GCBase const&) = delete;
+	GCBase& operator=(GCBase const&) = delete;
 	~GCBase() { --base_count; }
 
 	int get_x() const { return x; }
@@ -46,8 +48,9 @@ struct GCDerived : GCBase
 	static std::atomic<int> derived_count;
 	int y;
 
-	explicit GCDerived(int v = 0)
-		: GCBase(v), y(v * 2) { ++derived_count; }
+	explicit GCDerived(int v = 0) : GCBase(v), y(v * 2) { ++derived_count; }
+	GCDerived(GCDerived const&) = delete;
+	GCDerived& operator=(GCDerived const&) = delete;
 	~GCDerived() { --derived_count; }
 
 	int get_y() const { return y; }
@@ -58,11 +61,12 @@ std::atomic<int> GCDerived::derived_count = 0;
 void force_gc(v8::Isolate* isolate, bool drain = true)
 {
 	// Force GC twice to ensure weak callbacks are processed
-	isolate->RequestGarbageCollectionForTesting(
-		v8::Isolate::GarbageCollectionType::kFullGarbageCollection);
-	isolate->RequestGarbageCollectionForTesting(
-		v8::Isolate::GarbageCollectionType::kFullGarbageCollection);
-	if (drain) v8pp::detail::drain_native_destructions(isolate);
+	isolate->RequestGarbageCollectionForTesting(v8::Isolate::GarbageCollectionType::kFullGarbageCollection);
+	isolate->RequestGarbageCollectionForTesting(v8::Isolate::GarbageCollectionType::kFullGarbageCollection);
+	if (drain)
+	{
+		v8pp::detail::drain_native_destructions(isolate);
+	}
 }
 
 template<typename Traits>
@@ -75,9 +79,7 @@ void test_gc_stress_bulk()
 	v8::HandleScope scope(isolate);
 
 	v8pp::class_<GCObj, Traits> GCObj_class(isolate);
-	GCObj_class
-		.template ctor<int>()
-		.function("get", &GCObj::get);
+	GCObj_class.template ctor<int>().function("get", &GCObj::get);
 
 	context.class_("GCObj", GCObj_class);
 
@@ -85,8 +87,7 @@ void test_gc_stress_bulk()
 	for (int batch = 0; batch < 100; ++batch)
 	{
 		v8::HandleScope batch_scope(isolate);
-		run_script<int>(context,
-			"for (var i = 0; i < 100; i++) { new GCObj(i); } 0");
+		run_script<int>(context, "for (var i = 0; i < 100; i++) { new GCObj(i); } 0");
 	}
 
 	// Force GC to reclaim all unreferenced objects
@@ -105,9 +106,7 @@ void test_gc_stress_mixed_lifespan()
 	v8::HandleScope scope(isolate);
 
 	v8pp::class_<GCObj, Traits> GCObj_class(isolate);
-	GCObj_class
-		.template ctor<int>()
-		.function("get", &GCObj::get);
+	GCObj_class.template ctor<int>().function("get", &GCObj::get);
 
 	context.class_("GCObj", GCObj_class);
 
@@ -124,8 +123,7 @@ void test_gc_stress_mixed_lifespan()
 	for (int batch = 0; batch < 100; ++batch)
 	{
 		v8::HandleScope batch_scope(isolate);
-		run_script<int>(context,
-			"for (var i = 0; i < 100; i++) { new GCObj(i); } 0");
+		run_script<int>(context, "for (var i = 0; i < 100; i++) { new GCObj(i); } 0");
 	}
 
 	force_gc(isolate);
@@ -162,9 +160,7 @@ void test_gc_stress_rapid_cycles()
 	v8::HandleScope scope(isolate);
 
 	v8pp::class_<GCObj, Traits> GCObj_class(isolate);
-	GCObj_class
-		.template ctor<int>()
-		.function("get", &GCObj::get);
+	GCObj_class.template ctor<int>().function("get", &GCObj::get);
 
 	context.class_("GCObj", GCObj_class);
 
@@ -172,8 +168,7 @@ void test_gc_stress_rapid_cycles()
 	for (int cycle = 0; cycle < 100; ++cycle)
 	{
 		v8::HandleScope cycle_scope(isolate);
-		run_script<int>(context,
-			"for (var i = 0; i < 100; i++) { new GCObj(i); } 0");
+		run_script<int>(context, "for (var i = 0; i < 100; i++) { new GCObj(i); } 0");
 		force_gc(isolate);
 	}
 
@@ -191,15 +186,10 @@ void test_gc_stress_inheritance()
 	v8::HandleScope scope(isolate);
 
 	v8pp::class_<GCBase, Traits> base_class(isolate);
-	base_class
-		.template ctor<int>()
-		.function("get_x", &GCBase::get_x);
+	base_class.template ctor<int>().function("get_x", &GCBase::get_x);
 
 	v8pp::class_<GCDerived, Traits> derived_class(isolate);
-	derived_class
-		.template ctor<int>()
-		.template inherit<GCBase>()
-		.function("get_y", &GCDerived::get_y);
+	derived_class.template ctor<int>().template inherit<GCBase>().function("get_y", &GCDerived::get_y);
 
 	context.class_("GCBase", base_class);
 	context.class_("GCDerived", derived_class);
@@ -208,8 +198,7 @@ void test_gc_stress_inheritance()
 	for (int batch = 0; batch < 50; ++batch)
 	{
 		v8::HandleScope batch_scope(isolate);
-		run_script<int>(context,
-			"for (var i = 0; i < 100; i++) { new GCDerived(i); } 0");
+		run_script<int>(context, "for (var i = 0; i < 100; i++) { new GCDerived(i); } 0");
 	}
 
 	force_gc(isolate);
@@ -228,11 +217,13 @@ void test_pending_collection_with_explicit_destruction()
 	auto context = make_test_context();
 	auto* isolate = context.isolate();
 	v8::HandleScope scope(isolate);
-	Binding binding(isolate, [&](v8::Isolate*, Pointer const& ptr)
+	Binding binding(isolate,
+		[&](v8::Isolate*, Pointer const& ptr)
 		{
 			++releases;
 			reentrant_value = run_script<int>(context, "gcControl");
-			Traits::destroy(ptr); });
+			Traits::destroy(ptr);
+		});
 	binding.template ctor<int>();
 	context.class_("Collected", binding);
 	run_script<int>(context, "var gcControl = 42; new Collected(7); 0");
@@ -256,13 +247,16 @@ struct WeakPasses
 	{
 		handle = &witness;
 		handle->Reset(isolate, wrapper);
-		handle->SetWeak(this, [](v8::WeakCallbackInfo<WeakPasses> const& first)
+		handle->SetWeak(
+			this,
+			[](v8::WeakCallbackInfo<WeakPasses> const& first)
 			{
 				auto* observed = first.GetParameter();
 				observed->handle->Reset();
 				observed->first = true;
-				first.SetSecondPassCallback([](v8::WeakCallbackInfo<WeakPasses> const& second)
-					{ second.GetParameter()->second = true; }); }, v8::WeakCallbackType::kParameter);
+				first.SetSecondPassCallback([](v8::WeakCallbackInfo<WeakPasses> const& second) { second.GetParameter()->second = true; });
+			},
+			v8::WeakCallbackType::kParameter);
 	}
 
 	void reach_first_pass(v8::Isolate* isolate) const
@@ -279,6 +273,65 @@ struct WeakPasses
 	}
 };
 
+enum class callback_cleanup
+{
+	reset,
+	dispose,
+	during_dispatch,
+};
+
+void test_callback_cleanup_between_weak_passes(callback_cleanup mode)
+{
+	WeakPasses passes;
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	v8::Global<v8::Object> witness;
+	std::weak_ptr<int> capture;
+	bool held_until_return = false;
+	if (mode == callback_cleanup::during_dispatch)
+	{
+		context.function("retire",
+			[&]
+			{
+				v8pp::cleanup(isolate);
+				isolate->LowMemoryNotification();
+				held_until_return = passes.second && !capture.expired();
+			});
+	}
+	{
+		v8::HandleScope callback_scope(isolate);
+		auto value = std::make_shared<int>(42);
+		capture = value;
+		auto carrier = v8pp::detail::external_data::set(isolate, [value] { return *value; });
+		passes.watch(isolate, witness, carrier.As<v8::Object>());
+	}
+
+	passes.reach_first_pass(isolate);
+	check("first weak pass preserves callback captures", !capture.expired());
+	if (mode == callback_cleanup::during_dispatch)
+	{
+		check("cleanup returns to JavaScript", run_script<bool>(context, "retire() === undefined"));
+		check("a queued capture survives the second pass inside a callback", held_until_return);
+		check("the outermost dispatch releases the queued capture", capture.expired());
+	}
+	else if (mode == callback_cleanup::dispose)
+	{
+		v8pp::dispose_bindings(isolate);
+		check("final disposal flushed the pending callback pass", passes.second);
+		check("final disposal released the callback capture", capture.expired());
+	}
+	else
+	{
+		v8pp::cleanup(isolate);
+		check("reset released the callback capture before the second pass", capture.expired() && !passes.second);
+		context.function("replacement", [] { return 73; });
+		force_gc(isolate);
+		check("the retired callback's second pass ran", passes.second);
+		check_eq("the new generation survives late collection", run_script<int>(context, "replacement()"), 73);
+	}
+}
+
 template<typename Traits>
 void test_explicit_destruction_between_weak_passes()
 {
@@ -290,10 +343,12 @@ void test_explicit_destruction_between_weak_passes()
 	auto* isolate = context.isolate();
 	v8::HandleScope scope(isolate);
 	v8::Global<v8::Object> witness;
-	Binding binding(isolate, [&](v8::Isolate*, Pointer const& ptr)
+	Binding binding(isolate,
+		[&](v8::Isolate*, Pointer const& ptr)
 		{
 			++releases;
-			Traits::destroy(ptr); });
+			Traits::destroy(ptr);
+		});
 	{
 		v8::HandleScope wrapper_scope(isolate);
 		passes.watch(isolate, witness, Binding::create_object(isolate, 7));
@@ -320,17 +375,14 @@ void test_shared_reimport_between_weak_passes(bool initially_imported)
 	auto* isolate = context.isolate();
 	v8::HandleScope scope(isolate);
 	v8::Global<v8::Object> witness;
-	Binding binding(isolate, [&](v8::Isolate*, std::shared_ptr<GCObj> const&)
-		{ ++releases; });
+	Binding binding(isolate, [&](v8::Isolate*, std::shared_ptr<GCObj> const&) { ++releases; });
 	auto native = Traits::create<GCObj>(7);
 	std::weak_ptr<GCObj> lifetime = native;
 	{
 		v8::HandleScope wrapper_scope(isolate);
-		auto wrapper = initially_imported ? Binding::import_external(isolate, native)
-			: Binding::reference_external(isolate, native);
+		auto wrapper = initially_imported ? Binding::import_external(isolate, native) : Binding::reference_external(isolate, native);
 		passes.watch(isolate, witness, wrapper);
-		check_ex<std::runtime_error>("import rejects an already live wrapper", [&]
-			{ Binding::import_external(isolate, native); });
+		check_ex<std::runtime_error>("import rejects an already live wrapper", [&] { Binding::import_external(isolate, native); });
 	}
 
 	passes.reach_first_pass(isolate);
@@ -338,8 +390,8 @@ void test_shared_reimport_between_weak_passes(bool initially_imported)
 	{
 		auto other_owner = std::make_shared<int>();
 		std::shared_ptr<GCObj> mismatched(other_owner, native.get());
-		check_ex<std::runtime_error>("replacement rejects a different owner at the same address", [&]
-			{ Binding::import_external(isolate, mismatched); });
+		check_ex<std::runtime_error>(
+			"replacement rejects a different owner at the same address", [&] { Binding::import_external(isolate, mismatched); });
 		check("owner mismatch leaves the weak second pass pending", !passes.second);
 	}
 	{
@@ -350,8 +402,7 @@ void test_shared_reimport_between_weak_passes(bool initially_imported)
 		check("the import completed before the old second pass", !passes.second);
 		force_gc(isolate);
 		check("the old second pass ran", passes.second);
-		check("the old second pass preserved the replacement identity",
-			Binding::find_object(isolate, native) == replacement);
+		check("the old second pass preserved the replacement identity", Binding::find_object(isolate, native) == replacement);
 		check_eq("the replacement retains responsibility for native destruction", releases, 0);
 		native.reset();
 		check("the replacement keeps the shared object alive", !lifetime.expired());
@@ -377,15 +428,17 @@ void test_shared_reimport_with_second_pass_during_preparation(bool throw_from_co
 	auto* isolate = context.isolate();
 	v8::HandleScope scope(isolate);
 	v8::Global<v8::Object> witness;
-	Binding binding(isolate, [&](v8::Isolate*, std::shared_ptr<Item> const&)
-		{ ++releases; });
+	Binding binding(isolate, [&](v8::Isolate*, std::shared_ptr<Item> const&) { ++releases; });
 	binding.const_property("constant", &Item::constant);
 	auto native = std::make_shared<Item>(Item{ [&]
 		{
 			if (collect_during_read)
 			{
 				force_gc(isolate, false);
-				if (throw_from_constant) throw std::runtime_error("constant unavailable during replacement");
+				if (throw_from_constant)
+				{
+					throw std::runtime_error("constant unavailable during replacement");
+				}
 			}
 			return 42;
 		} });
@@ -408,8 +461,7 @@ void test_shared_reimport_with_second_pass_during_preparation(bool throw_from_co
 		{
 			error = thrown.what();
 		}
-		check_eq("failed replacement retains the original setup error", error,
-			std::string("constant unavailable during replacement"));
+		check_eq("failed replacement retains the original setup error", error, std::string("constant unavailable during replacement"));
 		check("old second pass ran during failed preparation", passes.second);
 		check("failed preparation did not publish a wrapper", Binding::find_object(isolate, native).IsEmpty());
 		force_gc(isolate);
@@ -441,7 +493,10 @@ void test_managed_wrapper_thread_transfer()
 {
 	using Binding = v8pp::class_<GCObj>;
 	auto* platform = managed_test_platform();
-	if (!platform) return;
+	if (!platform)
+	{
+		return;
+	}
 
 	int releases = 0;
 	auto managed = v8pp::context::create_isolate(*platform);
@@ -449,32 +504,38 @@ void test_managed_wrapper_thread_transfer()
 	check("thread-transfer test uses managed wrappers", v8pp::context::has_managed_wrappers(isolate));
 	std::unique_ptr<v8pp::context> context;
 	std::exception_ptr worker_error;
-	std::thread worker([&]
+	std::thread worker(
+		[&]
 		{
-		v8::Locker lock(isolate);
-		v8::Isolate::Scope isolate_scope(isolate);
-		v8::HandleScope scope(isolate);
-		try
-		{
-			auto bound = std::make_unique<v8pp::context>(isolate, nullptr, false, false);
-			v8::Context::Scope context_scope(bound->impl());
-			Binding binding(isolate, [&](v8::Isolate*, GCObj* const& ptr)
-				{
-					++releases;
-					delete ptr;
-				});
-			binding.ctor<int>().function("get", &GCObj::get);
-			bound->class_("TransferObject", binding);
-			check_eq("worker registers a wrapper on a transferred isolate",
-				run_script<int>(*bound, "var transferObject = new TransferObject(42); transferObject.get()"), 42);
-			context = std::move(bound);
-		}
-		catch (...)
-		{
-			worker_error = std::current_exception();
-		} });
+			v8::Locker lock(isolate);
+			v8::Isolate::Scope isolate_scope(isolate);
+			v8::HandleScope scope(isolate);
+			try
+			{
+				auto bound = std::make_unique<v8pp::context>(isolate, nullptr, false, false);
+				v8::Context::Scope context_scope(bound->impl());
+				Binding binding(isolate,
+					[&](v8::Isolate*, GCObj* const& ptr)
+					{
+						++releases;
+						delete ptr;
+					});
+				binding.ctor<int>().function("get", &GCObj::get);
+				bound->class_("TransferObject", binding);
+				check_eq("worker registers a wrapper on a transferred isolate",
+					run_script<int>(*bound, "var transferObject = new TransferObject(42); transferObject.get()"), 42);
+				context = std::move(bound);
+			}
+			catch (...)
+			{
+				worker_error = std::current_exception();
+			}
+		});
 	worker.join();
-	if (worker_error) std::rethrow_exception(worker_error);
+	if (worker_error)
+	{
+		std::rethrow_exception(worker_error);
+	}
 
 	{
 		v8::Locker lock(isolate);
@@ -482,8 +543,7 @@ void test_managed_wrapper_thread_transfer()
 		v8::HandleScope scope(isolate);
 		auto bound = std::move(context);
 		v8::Context::Scope context_scope(bound->impl());
-		check_eq("the same wrapper dispatches after returning to the creator thread",
-			run_script<int>(*bound, "transferObject.get()"), 42);
+		check_eq("the same wrapper dispatches after returning to the creator thread", run_script<int>(*bound, "transferObject.get()"), 42);
 		run_script<bool>(*bound, "transferObject = null; true");
 		force_gc(isolate);
 		check_eq("GC retires the transferred managed wrapper once", releases, 1);
@@ -504,8 +564,7 @@ void test_gc_stress()
 			v8::HandleScope scope(context.isolate());
 			auto value = std::make_shared<int>(42);
 			captured = value;
-			context.function("captured", [value]
-				{ return *value; });
+			context.function("captured", [value] { return *value; });
 			value.reset();
 			check_eq("captured callback works before teardown", run_script<int>(context, "captured()"), 42);
 		}
@@ -522,7 +581,8 @@ void test_gc_stress()
 			int value = 22;
 			int get() const { return value; }
 		};
-		struct Both : Left
+		struct Both
+			: Left
 			, Right
 		{
 		};
@@ -536,8 +596,7 @@ void test_gc_stress()
 			v8pp::class_<Both, Traits> derived(isolate);
 			derived.template inherit<Right>().template ctor<>();
 			context.class_("Both", derived);
-			check_eq("inherited constant property adjusts the base pointer",
-				run_script<int>(context, "new Both().constant"), 22);
+			check_eq("inherited constant property adjusts the base pointer", run_script<int>(context, "new Both().constant"), 22);
 		};
 		check_const_property.template operator()<v8pp::raw_ptr_traits>();
 		check_const_property.template operator()<v8pp::shared_ptr_traits>();
@@ -557,6 +616,9 @@ void test_gc_stress()
 	test_pending_collection_with_explicit_destruction<v8pp::raw_ptr_traits>();
 	test_pending_collection_with_explicit_destruction<v8pp::shared_ptr_traits>();
 #if V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION == 9 && V8_BUILD_NUMBER == 202 && V8_PATCH_LEVEL == 28
+	test_callback_cleanup_between_weak_passes(callback_cleanup::reset);
+	test_callback_cleanup_between_weak_passes(callback_cleanup::dispose);
+	test_callback_cleanup_between_weak_passes(callback_cleanup::during_dispatch);
 	test_explicit_destruction_between_weak_passes<v8pp::raw_ptr_traits>();
 	test_explicit_destruction_between_weak_passes<v8pp::shared_ptr_traits>();
 	test_shared_reimport_between_weak_passes(false);

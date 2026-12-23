@@ -1,11 +1,14 @@
 #pragma once
 
-#include <string>
-#include <map>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
 
-#include <v8.h>
+#include "v8pp/v8_compat.hpp"
 
 #include "v8pp/convert.hpp"
 #include "v8pp/function.hpp"
@@ -14,7 +17,7 @@
 
 namespace v8 {
 class CppHeap;
-}
+} // namespace v8
 
 namespace v8pp {
 
@@ -23,22 +26,26 @@ class module;
 template<typename T, typename Traits>
 class class_;
 
-/// V8 isolate and context wrapper
+/// V8 isolate and context wrapper. Serialize access, moves and destruction
+/// with the isolate's other work. A borrowed isolate must outlive the context.
 class context
 {
 public:
 	/// Create a portable isolate. The caller owns the allocator and the isolate.
 	/// With a null allocator, retrieve the new allocator with GetArrayBufferAllocator().
 	/// Call dispose_bindings in a live context before disposing the isolate.
-	static v8::Isolate* create_isolate(v8::ArrayBuffer::Allocator* allocator = nullptr);
+	[[nodiscard]] static v8::Isolate* create_isolate(v8::ArrayBuffer::Allocator* allocator = nullptr);
 
 	struct managed_isolate_deleter
 	{
+		// unique_ptr checks default construction before context is complete.
+		managed_isolate_deleter() noexcept : heap_(nullptr) {}
 		void operator()(v8::Isolate* isolate) const noexcept;
 
 	private:
 		friend class context;
-		v8::CppHeap* heap_ = nullptr;
+		// Keep the deleter layout independent of the selected wrapper backend.
+		[[maybe_unused]] v8::CppHeap* heap_;
 	};
 	using owned_managed_isolate = std::unique_ptr<v8::Isolate, managed_isolate_deleter>;
 
@@ -48,13 +55,9 @@ public:
 	/// borrowed. The default allocator and managed heap belong to the result.
 	/// Call dispose_bindings while a context is still usable, retain its result
 	/// through isolate disposal, and leave all V8 scopes before destroying this owner.
-	static owned_managed_isolate create_isolate(v8::Platform& platform,
-		v8::ArrayBuffer::Allocator* allocator = nullptr);
+	[[nodiscard]] static owned_managed_isolate create_isolate(v8::Platform& platform, v8::ArrayBuffer::Allocator* allocator = nullptr);
 
-	static bool has_managed_wrappers(v8::Isolate* isolate) noexcept
-	{
-		return detail::has_managed_wrappers(isolate);
-	}
+	static bool has_managed_wrappers(v8::Isolate* isolate) noexcept { return detail::has_managed_wrappers(isolate); }
 
 	struct options
 	{
@@ -75,11 +78,8 @@ public:
 	/// cleaned up when the last such owner is destroyed.
 	/// A borrowed isolate's host calls dispose_bindings in a live context at final
 	/// teardown and keeps the returned plugin handles through isolate disposal.
-	explicit context(v8::Isolate* isolate = nullptr,
-		v8::ArrayBuffer::Allocator* allocator = nullptr,
-		bool add_default_global_methods = true,
-		bool enter_context = true,
-		v8::Local<v8::ObjectTemplate> global = {});
+	explicit context(v8::Isolate* isolate = nullptr, v8::ArrayBuffer::Allocator* allocator = nullptr,
+		bool add_default_global_methods = true, bool enter_context = true, v8::Local<v8::ObjectTemplate> global = {});
 
 	explicit context(options const& opts);
 
@@ -100,21 +100,21 @@ public:
 	/// Global object in this context
 	v8::Local<v8::Object> global() { return impl()->Global(); }
 
-	/// Library search path
+	/// UTF-8 library search path
 	std::string const& lib_path() const { return lib_path_; }
 
 	/// Set new library search path
 	void set_lib_path(std::string const& lib_path) { lib_path_ = lib_path; }
 
-	/// Run script file, returns script result
-	/// or empty handle on failure, use v8::TryCatch around it to find out why.
+	/// Run a script from a UTF-8 filename. Throws if the file cannot be opened.
+	/// Returns an empty handle on script failure. Use v8::TryCatch to inspect it.
 	/// Must be invoked in a v8::HandleScope
 	v8::Local<v8::Value> run_file(std::string const& filename);
 
 	/// The same as run_file but uses string as the script source
 	v8::Local<v8::Value> run_script(std::string_view source, std::string_view filename = "");
 
-	/// Set a V8 value in the context global object with specified name
+	/// Set a global value. A throwing JavaScript setter is reported to v8::TryCatch.
 	context& value(std::string_view name, v8::Local<v8::Value> value);
 
 	/// Set module to the context global object
@@ -139,14 +139,15 @@ public:
 	template<typename Function, typename... Defs, typename Traits = raw_ptr_traits>
 	context& function(std::string_view name, Function&& func, v8pp::defaults<Defs...> defs)
 	{
-		using Fun = typename std::decay_t<Function>;
+		using Fun = std::decay_t<Function>;
 		static_assert(detail::is_callable<Fun>::value, "Function must be callable");
 		return value(name, wrap_function<Function, Traits>(isolate_, name, std::forward<Function>(func), std::move(defs)));
 	}
 
 	/// Set multiple overloaded functions to the context global object
 	template<typename F1, typename F2, typename... Fs, typename Traits = raw_ptr_traits>
-	requires(detail::is_callable<std::decay_t<F2>>::value || std::is_member_function_pointer_v<std::decay_t<F2>> || is_overload_entry<std::decay_t<F2>>::value)
+	requires(detail::is_callable<std::decay_t<F2>>::value || std::is_member_function_pointer_v<std::decay_t<F2>> ||
+		is_overload_entry<std::decay_t<F2>>::value)
 	context& function(std::string_view name, F1&& f1, F2&& f2, Fs&&... fs)
 	{
 		return value(name, wrap_overload<Traits>(isolate_, name, std::forward<F1>(f1), std::forward<F2>(f2), std::forward<Fs>(fs)...));
@@ -158,7 +159,7 @@ public:
 	{
 		v8::HandleScope scope(isolate_);
 		cl.class_function_template()->SetClassName(v8pp::to_v8_name(isolate_, name));
-		return value(name, cl.js_function_template()->GetFunction(isolate_->GetCurrentContext()).ToLocalChecked());
+		return value(name, detail::checked_local(cl.js_function_template()->GetFunction(isolate_->GetCurrentContext())));
 	}
 
 private:
@@ -176,7 +177,9 @@ private:
 	static void run_file(v8::FunctionCallbackInfo<v8::Value> const& args);
 
 	struct dynamic_module;
-	std::map<std::string, dynamic_module> modules_;
+	using module_cache = std::map<std::string, dynamic_module>;
+	// MSVC's map allocates even on move. Only contexts loading plugins need it.
+	std::unique_ptr<module_cache> modules_;
 	std::string lib_path_;
 };
 

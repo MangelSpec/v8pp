@@ -1,6 +1,20 @@
 #pragma once
 
+// V8 uses numeric_limits<T>::min() and max(). A host may already have
+// included windows.h and may still need its function-like macros afterward.
+#if defined(_WIN32)
+#pragma push_macro("min")
+#pragma push_macro("max")
+#undef min
+#undef max
+#endif
+
 #include <v8.h>
+
+#if defined(_WIN32)
+#pragma pop_macro("max")
+#pragma pop_macro("min")
+#endif
 
 namespace v8pp::detail {
 
@@ -21,6 +35,46 @@ using accessor_setter_callback = v8::AccessorNameSetterCallbackV2;
 #else
 using setter_callback_info = v8::PropertyCallbackInfo<void>;
 using accessor_setter_callback = v8::AccessorNameSetterCallback;
+#endif
+
+// Earlier V8 releases take an access-control argument and, on V8 9,
+// an empty accessor signature. Select the overload supplied by the SDK.
+template<typename ObjectTemplate>
+void set_native_data_property(v8::Local<ObjectTemplate> object, v8::Local<v8::Name> name, v8::AccessorNameGetterCallback getter,
+	accessor_setter_callback setter, v8::Local<v8::Value> data, v8::SideEffectType effect)
+{
+	if constexpr (requires { object->SetNativeDataProperty(name, getter, setter, data, v8::DontDelete, effect); })
+	{
+		object->SetNativeDataProperty(name, getter, setter, data, v8::DontDelete, effect);
+	}
+	else if constexpr (requires { object->SetNativeDataProperty(name, getter, setter, data, v8::DontDelete, {}, effect); })
+	{
+		object->SetNativeDataProperty(name, getter, setter, data, v8::DontDelete, {}, effect);
+	}
+	else
+	{
+		object->SetNativeDataProperty(name, getter, setter, data, v8::DontDelete, {}, {}, effect);
+	}
+}
+
+#if V8_MAJOR_VERSION < 12 || (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION < 9)
+template<typename ObjectTemplate>
+void set_class_accessor(v8::Local<ObjectTemplate> object, v8::Local<v8::Name> name, v8::AccessorNameGetterCallback getter,
+	accessor_setter_callback setter, v8::Local<v8::Value> data, v8::SideEffectType effect)
+{
+	if constexpr (requires { object->SetAccessor(name, getter, setter, data, v8::DontDelete, effect); })
+	{
+		object->SetAccessor(name, getter, setter, data, v8::DontDelete, effect);
+	}
+	else if constexpr (requires { object->SetAccessor(name, getter, setter, data, {}, v8::DontDelete, effect); })
+	{
+		object->SetAccessor(name, getter, setter, data, {}, v8::DontDelete, effect);
+	}
+	else
+	{
+		object->SetAccessor(name, getter, setter, data, {}, v8::DontDelete, {}, effect);
+	}
+}
 #endif
 
 inline v8::Local<v8::External> new_external(v8::Isolate* isolate, void* value)

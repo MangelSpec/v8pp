@@ -21,9 +21,13 @@ struct dispatch_counts
 inline thread_local dispatch_counts current_dispatch_counts;
 
 inline void reset_dispatch_counts() noexcept
-{ current_dispatch_counts = {}; }
+{
+	current_dispatch_counts = {};
+}
 inline dispatch_counts read_dispatch_counts() noexcept
-{ return current_dispatch_counts; }
+{
+	return current_dispatch_counts;
+}
 #endif
 
 inline void count_dispatch(std::uint64_t dispatch_counts::* counter) noexcept

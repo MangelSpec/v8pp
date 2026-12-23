@@ -1,7 +1,8 @@
 #include "v8pp/class.hpp"
 
+#include <algorithm>
 #include <cassert>
-#include <cstdio> // for snprintf
+#include <cstdio>
 #include <tuple>
 #include <utility>
 
@@ -15,23 +16,12 @@ namespace v8pp::detail {
 static V8PP_IMPL std::string pointer_str(void const* ptr)
 {
 	std::string buf(sizeof(void*) * 2 + 3, 0); // +3 for 0x and \0 terminator
-	int const len =
-#if defined(_MSC_VER) && (_MSC_VER < 1900)
-		sprintf_s(&buf[0], buf.size(), "%p", ptr);
-#else
-		snprintf(&buf[0], buf.size(), "%p", ptr);
-#endif
-	buf.resize(len < 0 ? 0 : len);
+	int const len = std::snprintf(buf.data(), buf.size(), "%p", ptr);
+	buf.resize(len < 0 ? 0 : static_cast<size_t>(len));
 	return buf;
 }
 
-/////////////////////////////////////////////////////////////////////////////
-//
-// class_info
-//
-V8PP_IMPL class_info::class_info(type_info const& type, type_info const& traits)
-	: type(type)
-	, traits(traits)
+V8PP_IMPL class_info::class_info(type_info const& type, type_info const& traits) : type(type), traits(traits)
 {
 }
 
@@ -50,8 +40,7 @@ static V8PP_IMPL v8::Local<v8::Private> wrapper_marker(v8::Isolate* isolate)
 	return v8::Private::ForApi(isolate, v8pp::to_v8_name(isolate, "v8pp.wrapper"));
 }
 
-V8PP_IMPL weak_wrapper::weak_wrapper(classes& state)
-	: state(state)
+V8PP_IMPL weak_wrapper::weak_wrapper(classes& state) : state(state)
 {
 }
 
@@ -65,40 +54,47 @@ V8PP_IMPL void weak_wrapper::reset_weak_handle()
 
 V8PP_IMPL void weak_wrapper::make_weak(v8::Global<v8::Object>& handle)
 {
-	assert(!weak_handle);
+	assert(!weak_handle && "Only one weak handle may track a wrapper");
 	weak_handle = &handle;
-	handle.SetWeak(this, [](v8::WeakCallbackInfo<weak_wrapper> const& first)
+	handle.SetWeak(
+		this,
+		[](v8::WeakCallbackInfo<weak_wrapper> const& first)
 		{
-		auto& entry = *first.GetParameter();
-		entry.reset_weak_handle();
-		auto*& head = entry.state.pending_weak_;
-		entry.previous = &head;
-		entry.next = head;
-		if (head) head->previous = &entry.next;
-		head = &entry;
-		first.SetSecondPassCallback([](v8::WeakCallbackInfo<weak_wrapper> const& second)
-		{
-			auto* entry = second.GetParameter();
-			*entry->previous = entry->next;
-			if (entry->next) entry->next->previous = entry->previous;
-			entry->previous = nullptr;
-			if (entry->detached)
+			auto& entry = *first.GetParameter();
+			entry.reset_weak_handle();
+			auto*& head = entry.state.pending_weak_;
+			entry.previous = &head;
+			entry.next = head;
+			if (head)
 			{
-				auto& state = entry->state;
-				delete entry;
-				state.release_if_idle();
+				head->previous = &entry.next;
 			}
-			else
-			{
-				entry->collect();
-			}
-		}); }, v8::WeakCallbackType::kParameter);
+			head = &entry;
+			first.SetSecondPassCallback(
+				[](v8::WeakCallbackInfo<weak_wrapper> const& second)
+				{
+					auto* entry = second.GetParameter();
+					*entry->previous = entry->next;
+					if (entry->next)
+					{
+						entry->next->previous = entry->previous;
+					}
+					entry->previous = nullptr;
+					if (entry->detached)
+					{
+						auto& state = entry->state;
+						delete entry;
+						state.release_if_idle();
+					}
+					else
+					{
+						entry->collect();
+					}
+				});
+		},
+		v8::WeakCallbackType::kParameter);
 }
 
-/////////////////////////////////////////////////////////////////////////////
-//
-// object_registry
-//
 template<typename Traits>
 V8PP_IMPL object_registry<Traits>::object_registry(classes& state, v8::Isolate* isolate, type_info const& type, dtor_function&& dtor)
 	: class_info(type, type_id<Traits>())
@@ -110,7 +106,9 @@ V8PP_IMPL object_registry<Traits>::object_registry(classes& state, v8::Isolate* 
 	v8::HandleScope scope(isolate_);
 
 	v8::Local<v8::FunctionTemplate> func = v8::FunctionTemplate::New(isolate_);
-	v8::Local<v8::FunctionTemplate> js_func = v8::FunctionTemplate::New(isolate_, [](v8::FunctionCallbackInfo<v8::Value> const& args)
+	v8::Local<v8::FunctionTemplate> js_func = v8::FunctionTemplate::New(
+		isolate_,
+		[](v8::FunctionCallbackInfo<v8::Value> const& args)
 		{
 			v8::Isolate* isolate = args.GetIsolate();
 			v8::TryCatch try_catch(isolate);
@@ -118,22 +116,39 @@ V8PP_IMPL object_registry<Traits>::object_registry(classes& state, v8::Isolate* 
 			{
 				native_dispatch_scope dispatch(isolate);
 				external_data::pin callback(args.Data());
-				if (!args.IsConstructCall()) throw std::runtime_error("must be called with new");
+				if (!args.IsConstructCall())
+				{
+					throw std::runtime_error("must be called with new");
+				}
 				auto* this_ = callback.get<object_registry*>();
 				auto registry = this_->shared_from_this();
-				auto wrapped = this_->wrap_object(args);
+				auto wrapped = this_->wrap_object(args, { callback, try_catch });
 				if (!try_catch.HasCaught())
 				{
-					if (wrapped.IsEmpty()) throw std::runtime_error("wrapped nullptr");
+					if (wrapped.IsEmpty())
+					{
+						throw std::runtime_error("wrapped nullptr");
+					}
 					args.GetReturnValue().Set(wrapped);
 				}
 			}
 			catch (std::exception const& ex)
 			{
-				if (!try_catch.HasCaught()) throw_ex(isolate, ex.what());
+				if (!try_catch.HasCaught())
+				{
+					throw_ex(isolate, ex.what());
+				}
 			}
-			if (try_catch.HasCaught()) try_catch.ReThrow();
-		}, external_data::set(isolate, this, &callbacks));
+			catch (...)
+			{
+				detail::throw_unknown_exception(isolate, try_catch);
+			}
+			if (try_catch.HasCaught())
+			{
+				try_catch.ReThrow();
+			}
+		},
+		external_data::set(isolate, this, &callbacks));
 
 	func_.Reset(isolate, func);
 	js_func_.Reset(isolate, js_func);
@@ -148,7 +163,7 @@ V8PP_IMPL object_registry<Traits>::object_registry(classes& state, v8::Isolate* 
 template<typename Traits>
 V8PP_IMPL object_registry<Traits>::~object_registry()
 {
-	assert(objects_.empty());
+	assert(objects_.empty() && "Retire all objects before destroying the registry");
 }
 
 template<typename Traits>
@@ -162,8 +177,7 @@ V8PP_IMPL void object_registry<Traits>::retire()
 	}
 	for (auto* derived : derivatives_)
 	{
-		std::erase_if(derived->bases_, [this](base_class_info const& base)
-			{ return base.info == this; });
+		std::erase_if(derived->bases_, [this](base_class_info const& base) { return base.info == this; });
 	}
 	bases_.clear();
 	derivatives_.clear();
@@ -172,10 +186,7 @@ V8PP_IMPL void object_registry<Traits>::retire()
 
 template<typename Traits>
 V8PP_IMPL object_registry<Traits>::wrapped_object::wrapped_object(object_registry& registry, object_id id, size_t size)
-	: weak_wrapper(registry.state_)
-	, registry(registry)
-	, id(id)
-	, size(size)
+	: weak_wrapper(registry.state_), registry(registry), id(id), size(size)
 {
 }
 
@@ -183,14 +194,15 @@ template<typename Traits>
 V8PP_IMPL void object_registry<Traits>::wrapped_object::collect()
 {
 	// An explicit wrap in progress will publish a replacement or retire this receipt.
-	if (!replacement) registry.detach_object(id);
+	if (!replacement)
+	{
+		registry.detach_object(id);
+	}
 }
 
 template<typename Traits>
-V8PP_IMPL object_registry<Traits>::external_replacement::external_replacement(
-	wrapped_object& receipt)
-	: registry(receipt.registry)
-	, id(receipt.id)
+V8PP_IMPL object_registry<Traits>::external_replacement::external_replacement(wrapped_object& receipt)
+	: registry(receipt.registry), id(receipt.id)
 {
 	receipt.replacement = this;
 }
@@ -201,13 +213,15 @@ V8PP_IMPL void object_registry<Traits>::external_replacement::cancel() const
 	if (auto* receipt = find())
 	{
 		receipt->replacement = nullptr;
-		if (!receipt->previous) registry.detach_object(id);
+		if (!receipt->previous)
+		{
+			registry.detach_object(id);
+		}
 	}
 }
 
 template<typename Traits>
-V8PP_IMPL typename object_registry<Traits>::wrapped_object*
-object_registry<Traits>::external_replacement::find() const
+V8PP_IMPL typename object_registry<Traits>::wrapped_object* object_registry<Traits>::external_replacement::find() const
 {
 	auto const position = registry.objects_.find(id);
 	if (position == registry.objects_.end() || position->second.receipt->replacement != this)
@@ -219,8 +233,7 @@ object_registry<Traits>::external_replacement::find() const
 
 template<typename Traits>
 V8PP_IMPL object_registry<Traits>::factory_call::factory_call(object_registry& registry)
-	: registry(registry)
-	, previous(std::exchange(registry.factory_call_, this))
+	: registry(registry), previous(std::exchange(registry.factory_call_, this))
 {
 }
 
@@ -233,9 +246,12 @@ V8PP_IMPL object_registry<Traits>::factory_call::~factory_call()
 template<typename Traits>
 V8PP_IMPL bool object_registry<Traits>::owns_new_factory_result(object_id id) const
 {
-	if (objects_.contains(id)) return false;
+	if (objects_.contains(id))
+	{
+		return false;
+	}
 	auto const& retired_objects = factory_call_->retired_objects;
-	if (std::find(retired_objects.begin(), retired_objects.end(), id) != retired_objects.end())
+	if (std::ranges::find(retired_objects, id) != retired_objects.end())
 	{
 		return false;
 	}
@@ -249,14 +265,17 @@ V8PP_IMPL void object_registry<Traits>::rollback_factory_result(pointer_type con
 {
 	if (object && size && owns_new_factory_result(Traits::pointer_id(object)))
 	{
-		defer_native_destruction(isolate_, [isolate = isolate_, destroy = dtor_, object]
-			{ (*destroy)(isolate, object); });
+		defer_native_destruction(isolate_, [isolate = isolate_, destroy = dtor_, object] { (*destroy)(isolate, object); });
 	}
 }
 
 template<typename Traits>
 V8PP_IMPL bool object_registry<Traits>::apply_const_properties(v8::Local<v8::Object> obj, pointer_type const& ext)
 {
+	if (bases_.empty() && const_properties.empty())
+	{
+		return !retired;
+	}
 	// Converting a constant can run native code that retires its class or bases.
 	if (!bases_.empty())
 	{
@@ -268,8 +287,23 @@ V8PP_IMPL bool object_registry<Traits>::apply_const_properties(v8::Local<v8::Obj
 		}
 		for (auto const& [base, cast] : bases)
 		{
-			if (retired || base->retired ||
-				!static_cast<object_registry&>(*base).apply_const_properties(obj, cast(ext)))
+			if (retired || base->retired)
+			{
+				return false;
+			}
+			auto const adjusted = [&ext, cast]
+			{
+				if constexpr (std::same_as<Traits, shared_ptr_traits>)
+				{
+					count_dispatch(&dispatch_counts::shared_owner_copies);
+					return pointer_type(ext, cast(ext.get()));
+				}
+				else
+				{
+					return cast(ext);
+				}
+			}();
+			if (!static_cast<object_registry&>(*base).apply_const_properties(obj, adjusted))
 			{
 				return false;
 			}
@@ -299,12 +333,8 @@ V8PP_IMPL bool object_registry<Traits>::apply_const_properties(v8::Local<v8::Obj
 template<typename Traits>
 V8PP_IMPL void object_registry<Traits>::add_base(object_registry& info, cast_function cast)
 {
-	auto it = std::find_if(bases_.begin(), bases_.end(),
-		[&info](base_class_info const& base)
-		{ return base.info == &info; });
-	if (it != bases_.end())
+	if (std::ranges::find(bases_, &info, &base_class_info::info) != bases_.end())
 	{
-		// assert(false && "duplicated inheritance");
 		throw std::runtime_error(class_name() + " is already inherited from " + info.class_name());
 	}
 	bases_.reserve(bases_.size() + 1);
@@ -314,7 +344,7 @@ V8PP_IMPL void object_registry<Traits>::add_base(object_registry& info, cast_fun
 }
 
 template<typename Traits>
-V8PP_IMPL bool object_registry<Traits>::cast(pointer_type& ptr, type_info const& actual_type) const
+V8PP_IMPL bool object_registry<Traits>::cast(cast_pointer& ptr, type_info const& actual_type) const
 {
 	if (this->type == actual_type || !ptr)
 	{
@@ -331,10 +361,10 @@ V8PP_IMPL bool object_registry<Traits>::cast(pointer_type& ptr, type_info const&
 		}
 	}
 
-	// slower way - walk on hierarhy
+	// Try indirect bases after checking all direct parents.
 	for (base_class_info const& base : bases_)
 	{
-		pointer_type p = base.cast(ptr);
+		cast_pointer p = base.cast(ptr);
 		if (base.info->cast(p, actual_type))
 		{
 			ptr = p;
@@ -411,7 +441,10 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::find_v8_object_by_id(ob
 	{
 		count_dispatch(&dispatch_counts::derived_registry_probes);
 		result = info->find_v8_object_by_id(id);
-		if (!result.IsEmpty()) break;
+		if (!result.IsEmpty())
+		{
+			break;
+		}
 	}
 	return result;
 }
@@ -425,8 +458,7 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_this(
 		return {};
 	}
 
-	native_dispatch_scope dispatch(isolate_);
-	auto self = shared_from_this();
+	// Both creation paths pin the registry and hold a dispatch scope.
 	if (retired)
 	{
 		throw std::runtime_error("native class has been retired");
@@ -437,7 +469,7 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_this(
 		throw std::runtime_error(class_name() + " duplicate object " + pointer_str(id));
 	}
 
-	v8::EscapableHandleScope scope(isolate_);
+	v8::HandleScope scope(isolate_);
 	if (obj->InternalFieldCount() != 2)
 	{
 		throw std::runtime_error("invalid native wrapper instance");
@@ -454,8 +486,7 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_this(
 	managed_wrapper_registration* managed_cell = nullptr;
 	if (managed_wrappers_)
 	{
-		managed_cell = cppgc::MakeGarbageCollected<managed_wrapper_registration>(
-			isolate_->GetCppHeap()->GetAllocationHandle());
+		managed_cell = cppgc::MakeGarbageCollected<managed_wrapper_registration>(isolate_->GetCppHeap()->GetAllocationHandle());
 		wrapped->managed_registration = managed_cell;
 		wrapped->registration = &managed_cell->registration;
 	}
@@ -466,8 +497,7 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_this(
 		wrapped->registration = wrapped->portable_registration.get();
 		v8::Local<v8::Context> context = isolate_->GetCurrentContext();
 		portable_cell = state_.create_portable_cell(context);
-		if (portable_cell.IsEmpty() ||
-			!obj->SetPrivate(context, wrapper_marker(isolate_), v8::True(isolate_)).FromMaybe(false) ||
+		if (portable_cell.IsEmpty() || !obj->SetPrivate(context, wrapper_marker(isolate_), v8::True(isolate_)).FromMaybe(false) ||
 			!obj->SetPrivate(context, state_.portable_key(), portable_cell).FromMaybe(false))
 		{
 			throw std::runtime_error("native wrapper registration failed");
@@ -529,13 +559,16 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_this(
 	}
 	// Rehash preserves the inline handle's address; detach unlinks it before erasure.
 	entry.make_weak(slot.wrapper);
-	if (replaced) reset_object(std::move(replaced));
+	if (replaced)
+	{
+		reset_object(std::move(replaced));
+	}
 	if (size)
 	{
 		increase_allocated_memory(size);
 	}
 
-	return scope.Escape(obj);
+	return obj;
 }
 
 template<typename Traits>
@@ -548,8 +581,7 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_external(pointer_t
 		{
 			auto& receipt = *position->second.receipt;
 			auto const& owner = std::get<pointer_type>(receipt.registration->owner);
-			if (!receipt.previous || receipt.replacement || !object.use_count() ||
-				(receipt.size && receipt.size != size) ||
+			if (!receipt.previous || receipt.replacement || !object.use_count() || (receipt.size && receipt.size != size) ||
 				object.owner_before(owner) || owner.owner_before(object))
 			{
 				throw std::runtime_error(class_name() + " duplicate object " + pointer_str(receipt.id));
@@ -585,7 +617,10 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_object(
 
 	native_dispatch_scope dispatch(isolate_);
 	auto self = shared_from_this();
-	if (retired) throw std::runtime_error("native class has been retired");
+	if (retired)
+	{
+		throw std::runtime_error("native class has been retired");
+	}
 	v8::EscapableHandleScope scope(isolate_);
 
 	v8::Local<v8::Context> context = isolate_->GetCurrentContext();
@@ -600,15 +635,13 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_object(
 }
 
 template<typename Traits>
-V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_object(v8::FunctionCallbackInfo<v8::Value> const& args)
+V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_object(
+	v8::FunctionCallbackInfo<v8::Value> const& args, conversion_guard const& guard)
 {
-	v8::TryCatch factory_error(isolate_);
-	native_dispatch_scope dispatch(isolate_);
-	auto self = shared_from_this();
+	// The constructor callback pins the registry and owns the dispatch and exception scopes.
 	auto ctor = ctor_;
 	if (retired || !ctor || !*ctor)
 	{
-		// assert(false && "create not allowed");
 		throw std::runtime_error(class_name() + " has no constructor");
 	}
 	factory_call factory(*this);
@@ -616,26 +649,37 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_object(v8::Functio
 	size_t size = 0;
 	try
 	{
-		std::tie(object, size) = (*ctor)(args);
-		if (!factory_error.HasCaught()) return wrap_this(args.This(), object, size);
+		std::tie(object, size) = (*ctor)(args, guard);
+		if (!guard.caught.HasCaught())
+		{
+			return wrap_this(args.This(), object, size);
+		}
 	}
 	catch (...)
 	{
 		rollback_factory_result(object, size);
-		if (factory_error.HasCaught()) factory_error.ReThrow();
 		throw;
 	}
 	rollback_factory_result(object, size);
-	factory_error.ReThrow();
 	return {};
 }
 
 template<typename Traits>
-V8PP_IMPL typename object_registry<Traits>::pointer_type
-object_registry<Traits>::unwrap_object(v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper)
+V8PP_IMPL typename object_registry<Traits>::pointer_type object_registry<Traits>::unwrap_object(
+	v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper)
 {
-	v8::EscapableHandleScope scope(isolate_);
+	return unwrap<false>(value, registered_wrapper);
+}
 
+template<typename Traits>
+V8PP_IMPL void* object_registry<Traits>::borrow_receiver(v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper)
+{
+	return unwrap<true>(value, registered_wrapper);
+}
+
+// On success value is the exact wrapper, even when lookup began on a delegate.
+V8PP_IMPL wrapper_registration* classes::find_registration(v8::Local<v8::Value>& value, [[maybe_unused]] bool managed)
+{
 	constexpr int max_prototype_depth = 16;
 	for (int depth = 0; depth <= max_prototype_depth && !value.IsEmpty() && value->IsObject(); ++depth)
 	{
@@ -648,12 +692,15 @@ object_registry<Traits>::unwrap_object(v8::Local<v8::Value> value, v8::Local<v8:
 
 		wrapper_registration* registration = nullptr;
 #if V8PP_ENABLE_MANAGED_WRAPPERS
-		if (managed_wrappers_)
+		if (managed)
 		{
 			if (obj->IsApiWrapper())
 			{
 				auto* cell = v8::Object::Unwrap<managed_wrapper_tag, managed_wrapper_registration>(isolate_, obj);
-				if (!cell) return nullptr;
+				if (!cell)
+				{
+					return nullptr;
+				}
 				registration = &cell->registration;
 			}
 		}
@@ -662,18 +709,20 @@ object_registry<Traits>::unwrap_object(v8::Local<v8::Value> value, v8::Local<v8:
 		{
 			auto context = isolate_->GetCurrentContext();
 			v8::Local<v8::Value> cell;
-			if (context.IsEmpty() || !obj->GetPrivate(context, state_.portable_key()).ToLocal(&cell))
+			if (context.IsEmpty() || !obj->GetPrivate(context, portable_key()).ToLocal(&cell))
 			{
 				return nullptr;
 			}
 			if (cell->IsObject())
 			{
 				auto entry = cell.As<v8::Object>()->GetInternalField(0).As<v8::Value>();
-				if (!entry->IsExternal()) return nullptr;
+				if (!entry->IsExternal())
+				{
+					return nullptr;
+				}
 				registration = static_cast<wrapper_registration*>(external_value(entry.As<v8::External>()));
 			}
-			else if (obj->HasPrivate(context, wrapper_marker(isolate_)).FromMaybe(true) ||
-				obj->InternalFieldCount() != 0)
+			else if (obj->HasPrivate(context, wrapper_marker(isolate_)).FromMaybe(true) || obj->InternalFieldCount() != 0)
 			{
 				return nullptr;
 			}
@@ -681,44 +730,90 @@ object_registry<Traits>::unwrap_object(v8::Local<v8::Value> value, v8::Local<v8:
 
 		if (registration)
 		{
-			auto* owner = registration->registry;
-			if (!owner || owner->retired || owner->traits != traits)
-			{
-				return nullptr;
-			}
-			auto* registry = static_cast<object_registry*>(owner);
-			if constexpr (std::same_as<pointer_type, std::shared_ptr<void>>)
-			{
-				count_dispatch(&dispatch_counts::shared_owner_copies);
-			}
-			pointer_type ptr = std::get<pointer_type>(registration->owner);
-			if constexpr (std::same_as<Traits, shared_ptr_traits>)
-			{
-				if (registry->type != type)
-				{
-					// The canonical owner pins the object while the cast graph adjusts its address.
-					auto adjusted = Traits::key(Traits::pointer_id(ptr));
-					if (!registry->cast(adjusted, type)) return nullptr;
-					ptr = pointer_type(std::move(ptr), adjusted.get());
-				}
-			}
-			else if (!registry->cast(ptr, type))
-			{
-				return nullptr;
-			}
-			if (registered_wrapper) *registered_wrapper = scope.Escape(obj);
-			return ptr;
+			return registration->registry && !registration->registry->retired ? registration : nullptr;
 		}
 		value = wrapper_prototype(obj);
 	}
 	return nullptr;
 }
 
+V8PP_IMPL v8::Local<v8::Object> overload_receiver(v8::Isolate* isolate, v8::Local<v8::Object> receiver)
+{
+	auto* state = classes::instance(classes::operation::get, isolate);
+	v8::Local<v8::Value> value = receiver;
+	if (state && state->find_registration(value, has_managed_wrappers(isolate)))
+	{
+		return value.As<v8::Object>();
+	}
+	return {};
+}
+
+template<typename Traits>
+template<bool Borrow>
+V8PP_IMPL auto object_registry<Traits>::unwrap(v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper)
+	-> std::conditional_t<Borrow, void*, pointer_type>
+{
+	auto* registration = state_.find_registration(value, managed_wrappers_);
+	if (!registration)
+	{
+		return nullptr;
+	}
+	auto const* registry = registration->registry;
+	if (registry != this && registry->traits != traits)
+	{
+		return nullptr;
+	}
+	auto const& object = std::get<pointer_type>(registration->owner);
+	// Borrowed calls keep the canonical owner pinned through native dispatch.
+	// Adjust only the address, then alias the owner if an owning result is needed.
+	auto ptr = [&object]() -> cast_pointer
+	{
+		if constexpr (std::same_as<Traits, shared_ptr_traits>)
+		{
+			return object.get();
+		}
+		else if constexpr (Borrow)
+		{
+			return Traits::key(Traits::pointer_id(object));
+		}
+		else
+		{
+			if constexpr (std::same_as<pointer_type, std::shared_ptr<void>>)
+			{
+				count_dispatch(&dispatch_counts::shared_owner_copies);
+			}
+			return object;
+		}
+	}();
+	if (registry != this && !static_cast<object_registry const*>(registry)->cast(ptr, type))
+	{
+		return nullptr;
+	}
+	if (registered_wrapper)
+	{
+		*registered_wrapper = value.As<v8::Object>();
+	}
+	if constexpr (std::same_as<Traits, shared_ptr_traits> && !Borrow)
+	{
+		count_dispatch(&dispatch_counts::shared_owner_copies);
+		return pointer_type(object, ptr);
+	}
+	else if constexpr (Borrow && !std::same_as<Traits, shared_ptr_traits>)
+	{
+		return Traits::pointer_id(ptr);
+	}
+	else
+	{
+		return ptr;
+	}
+}
+
 template<typename Traits>
 V8PP_IMPL void object_registry<Traits>::reset_object(std::unique_ptr<wrapped_object> wrapped)
 {
-	assert(!wrapped->registration->registry);
-	assert(!wrapped->weak_handle);
+	++native_dispatch_state::get(isolate_)->retirements;
+	assert(!wrapped->registration->registry && "Remove the registry link before releasing the owner");
+	assert(!wrapped->weak_handle && "Reset the weak handle before releasing the owner");
 	pointer_type object = std::get<pointer_type>(std::move(wrapped->registration->owner));
 	wrapped->registration->owner.template emplace<0>(nullptr);
 	if (!wrapped->portable_cell.IsEmpty())
@@ -728,7 +823,10 @@ V8PP_IMPL void object_registry<Traits>::reset_object(std::unique_ptr<wrapped_obj
 	}
 	wrapped->portable_registration.reset();
 #if V8PP_ENABLE_MANAGED_WRAPPERS
-	if (managed_wrappers_) wrapped->managed_registration.Clear();
+	if (managed_wrappers_)
+	{
+		wrapped->managed_registration.Clear();
+	}
 #endif
 	wrapped->registration = nullptr;
 	auto const size = wrapped->size;
@@ -748,24 +846,28 @@ V8PP_IMPL void object_registry<Traits>::reset_object(std::unique_ptr<wrapped_obj
 	}
 	if constexpr (std::is_same_v<pointer_type, void*>)
 	{
-		if (!size) return;
+		if (!size)
+		{
+			return;
+		}
 	}
 	else if (!object && !size)
 	{
 		return;
 	}
-	defer_native_destruction(isolate_, [isolate = isolate_, destroy = dtor_, object = std::move(object), size]
+	defer_native_destruction(isolate_,
+		[isolate = isolate_, destroy = dtor_, object = std::move(object), size]
 		{
-			if (size) (*destroy)(isolate, object); });
+			if (size)
+			{
+				(*destroy)(isolate, object);
+			}
+		});
 }
 
-/////////////////////////////////////////////////////////////////////////////
-//
-// classes
-//
 template<typename Traits>
-V8PP_IMPL object_registry<Traits>& classes::add(v8::Isolate* isolate, type_info const& type,
-	typename object_registry<Traits>::dtor_function&& dtor)
+V8PP_IMPL object_registry<Traits>& classes::add(
+	v8::Isolate* isolate, type_info const& type, typename object_registry<Traits>::dtor_function&& dtor)
 {
 	check_native_publication(isolate);
 	native_dispatch_scope dispatch(isolate);
@@ -773,7 +875,6 @@ V8PP_IMPL object_registry<Traits>& classes::add(v8::Isolate* isolate, type_info 
 	auto it = info->classes_.find(type.id());
 	if (it != info->classes_.end())
 	{
-		// assert(false && "class already registred");
 		throw std::runtime_error(it->second->class_name() + " is already exist in isolate " + pointer_str(isolate));
 	}
 	auto registry_ptr = std::make_shared<object_registry<Traits>>(*info, isolate, type, std::move(dtor));
@@ -794,7 +895,8 @@ V8PP_IMPL void classes::remove(v8::Isolate* isolate, type_info const& type)
 			type_info const& traits = type_id<Traits>();
 			if (it->second->traits != traits)
 			{
-				throw std::runtime_error(it->second->class_name() + " is already registered in isolate " + pointer_str(isolate) + " before of " + class_info::class_name(type, traits));
+				throw std::runtime_error(it->second->class_name() + " is already registered in isolate " + pointer_str(isolate) +
+					" before of " + class_info::class_name(type, traits));
 			}
 			it->second->retired = true;
 			auto registry = info->classes_.extract(it);
@@ -815,12 +917,12 @@ V8PP_IMPL object_registry<Traits>& classes::find(v8::Isolate* isolate, type_info
 		{
 			if (it->second->traits != traits)
 			{
-				throw std::runtime_error(it->second->class_name() + " is already registered in isolate " + pointer_str(isolate) + " before of " + class_info::class_name(type, traits));
+				throw std::runtime_error(it->second->class_name() + " is already registered in isolate " + pointer_str(isolate) +
+					" before of " + class_info::class_name(type, traits));
 			}
 			return *static_cast<object_registry<Traits>*>(it->second.get());
 		}
 	}
-	// assert(false && "class not registered");
 	throw std::runtime_error(class_info::class_name(type, traits) + " is not registered in isolate " + pointer_str(isolate));
 }
 
@@ -828,7 +930,10 @@ V8PP_IMPL void classes::remove_all(v8::Isolate* isolate)
 {
 	native_dispatch_scope dispatch(isolate);
 	auto* info = instance(operation::get, isolate);
-	if (!info) return;
+	if (!info)
+	{
+		return;
+	}
 	for (auto& [id, registry] : info->classes_)
 	{
 		registry->retired = true;
@@ -844,11 +949,15 @@ V8PP_IMPL void classes::remove_all(v8::Isolate* isolate)
 
 V8PP_IMPL classes* classes::instance(operation op, v8::Isolate* isolate)
 {
-	auto* state = op == operation::add
-		? &native_dispatch_state::ensure(isolate) : native_dispatch_state::get(isolate);
-	if (!state) return nullptr;
+	auto* state = op == operation::add ? &native_dispatch_state::ensure(isolate) : native_dispatch_state::get(isolate);
+	if (!state)
+	{
+		return nullptr;
+	}
 	if (!state->registrations && op == operation::add)
+	{
 		state->registrations.reset(new classes(isolate));
+	}
 	return static_cast<classes*>(state->registrations.get());
 }
 
@@ -885,9 +994,13 @@ V8PP_IMPL void classes::release_if_idle()
 V8PP_IMPL void dispose_native_registrations(v8::Isolate* isolate, std::exception_ptr* deferred_error)
 {
 	if (auto* state = native_dispatch_state::get(isolate); state && (state->depth || state->draining))
+	{
 		throw std::runtime_error("cannot dispose bindings during native dispatch");
+	}
 
-	if (auto* info = classes::instance(classes::operation::get, isolate); info && info->pending_weak_)
+	auto* info = classes::instance(classes::operation::get, isolate);
+	auto* state = native_dispatch_state::get(isolate);
+	if ((info && info->pending_weak_) || (state && state->pending_callbacks))
 	{
 		// Forced collection synchronously runs V8's queued second passes.
 		native_dispatch_scope dispatch(isolate);
@@ -899,7 +1012,10 @@ V8PP_IMPL void dispose_native_registrations(v8::Isolate* isolate, std::exception
 	}
 	catch (...)
 	{
-		if (!deferred_error) throw;
+		if (!deferred_error)
+		{
+			throw;
+		}
 		*deferred_error = std::current_exception();
 	}
 }
@@ -915,8 +1031,7 @@ V8PP_IMPL void cleanup(v8::Isolate* isolate)
 	detail::classes::remove_all(isolate);
 }
 
-V8PP_IMPL std::vector<std::shared_ptr<void>> dispose_bindings(v8::Isolate* isolate,
-	std::exception_ptr* deferred_error)
+V8PP_IMPL std::vector<std::shared_ptr<void>> dispose_bindings(v8::Isolate* isolate, std::exception_ptr* deferred_error)
 {
 	detail::native_disposal_scope disposing(isolate);
 	cleanup(isolate);

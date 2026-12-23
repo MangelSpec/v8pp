@@ -1,10 +1,12 @@
 #pragma once
 
+#include <cstddef>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include <v8.h>
+#include "v8pp/v8_compat.hpp"
 
 #include "v8pp/config.hpp"
 #include "v8pp/convert.hpp"
@@ -78,10 +80,12 @@ public:
 	bool get(std::string_view name, v8::Local<v8::Value>& out) const;
 
 	/// Retrieve and convert a value to C++ type T.
+	/// Local handles, including those in containers, use the caller's HandleScope.
+	/// Use owning strings for output. Text converted from V8 is temporary.
 	template<typename T>
 	bool get(std::string_view name, T& out) const
 	{
-		v8::HandleScope scope(isolate_);
+		detail::conversion_handle_scope<T> scope(isolate_);
 		v8::Local<v8::Value> val;
 		if (!get(name, val))
 		{
@@ -107,14 +111,14 @@ public:
 	std::vector<std::string> keys() const;
 
 	/// Save named values from a source context into this store.
-	/// Returns the number of values successfully saved.
-	size_t save_from(v8::Local<v8::Context> source,
-		std::initializer_list<std::string_view> names);
+	/// Skips missing values. A script exception stops the batch and is propagated
+	/// to the caller. Returns the number of values successfully saved.
+	size_t save_from(v8::Local<v8::Context> source, std::initializer_list<std::string_view> names);
 
 	/// Restore named values from this store into a target context.
-	/// Returns the number of values successfully restored.
-	size_t restore_to(v8::Local<v8::Context> target,
-		std::initializer_list<std::string_view> names) const;
+	/// Skips missing values. A script exception stops the batch and is propagated
+	/// to the caller. Returns the number of values successfully restored.
+	size_t restore_to(v8::Local<v8::Context> target, std::initializer_list<std::string_view> names) const;
 
 	/// Store a JSON-serialized deep copy of a value.
 	/// Returns false if serialization fails (e.g., circular references).
@@ -132,8 +136,7 @@ private:
 	v8::Global<v8::Object> store_obj_;
 
 	/// Like traverse_subobjects but creates missing intermediate objects.
-	static bool ensure_subobjects(v8::Isolate* isolate, v8::Local<v8::Context> context,
-		v8::Local<v8::Object>& obj, std::string_view& name);
+	static bool ensure_subobjects(v8::Isolate* isolate, v8::Local<v8::Context> context, v8::Local<v8::Object>& obj, std::string_view& name);
 };
 
 } // namespace v8pp

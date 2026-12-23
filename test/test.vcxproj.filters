@@ -1,26 +1,37 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <ClCompile Include="main.cpp" />
-    <ClCompile Include="test_call_v8.cpp" />
-    <ClCompile Include="test_throw_ex.cpp" />
-    <ClCompile Include="test_convert.cpp" />
-    <ClCompile Include="test_class.cpp" />
+    <ClCompile Include="test_adversarial.cpp" />
     <ClCompile Include="test_call_from_v8.cpp" />
+    <ClCompile Include="test_call_v8.cpp" />
+    <ClCompile Include="test_class.cpp" />
     <ClCompile Include="test_context.cpp" />
-    <ClCompile Include="test_property.cpp" />
+    <ClCompile Include="test_context_store.cpp" />
+    <ClCompile Include="test_convert.cpp" />
+    <ClCompile Include="test_fast_api.cpp" />
     <ClCompile Include="test_function.cpp" />
+    <ClCompile Include="test_gc_stress.cpp" />
+    <ClCompile Include="test_json.cpp" />
     <ClCompile Include="test_module.cpp" />
     <ClCompile Include="test_object.cpp" />
-    <ClCompile Include="test_json.cpp" />
-    <ClCompile Include="test_utility.cpp" />
+    <ClCompile Include="test_overload.cpp" />
+    <ClCompile Include="test_promise.cpp" />
+    <ClCompile Include="test_property.cpp" />
     <ClCompile Include="test_ptr_traits.cpp" />
+    <ClCompile Include="test_symbol.cpp" />
+    <ClCompile Include="test_thread_safety.cpp" />
+    <ClCompile Include="test_throw_ex.cpp" />
     <ClCompile Include="test_type_info.cpp" />
+    <ClCompile Include="test_utility.cpp" />
+    <ClCompile Include="windows_headers.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="test.hpp" />
+    <ClInclude Include="v8_runtime.hpp" />
   </ItemGroup>
   <ItemGroup>
     <None Include="packages.config" />
+    <None Include="run_scripts.cmake" />
   </ItemGroup>
 </Project>

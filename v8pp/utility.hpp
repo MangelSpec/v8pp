@@ -1,14 +1,17 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <concepts>
+#include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
-#include <optional>
 #include <type_traits>
+#include <utility>
 
 namespace v8pp::detail {
 
@@ -28,10 +31,6 @@ struct none
 template<typename Char>
 concept WideChar = std::same_as<Char, char16_t> || std::same_as<Char, char32_t> || std::same_as<Char, wchar_t>;
 
-/////////////////////////////////////////////////////////////////////////////
-//
-// is_string<T>
-//
 template<typename T>
 struct is_string : std::false_type
 {
@@ -67,10 +66,6 @@ struct is_string<wchar_t const*> : std::true_type
 {
 };
 
-/////////////////////////////////////////////////////////////////////////////
-//
-// is_mapping<T>
-//
 template<typename T>
 concept mapping = requires(T t) {
 	typename T::key_type;
@@ -84,10 +79,6 @@ struct is_mapping : std::bool_constant<mapping<T>>
 {
 };
 
-/////////////////////////////////////////////////////////////////////////////
-//
-// is_sequence<T>
-//
 template<typename T>
 concept sequence = !is_string<T>::value && requires(T t, typename T::value_type v) {
 	t.begin();
@@ -100,10 +91,6 @@ struct is_sequence : std::bool_constant<sequence<T>>
 {
 };
 
-/////////////////////////////////////////////////////////////////////////////
-//
-// has_reserve<T>
-//
 template<typename T>
 concept reservable = requires(T t) { t.reserve(size_t{}); };
 
@@ -112,10 +99,6 @@ struct has_reserve : std::bool_constant<reservable<T>>
 {
 };
 
-/////////////////////////////////////////////////////////////////////////////
-//
-// is_array<T>
-//
 template<typename T>
 struct is_array : std::false_type
 {
@@ -127,10 +110,7 @@ struct is_array<std::array<T, N>> : std::true_type
 	static constexpr size_t length = N;
 };
 
-/////////////////////////////////////////////////////////////////////////////
-//
-// is_set<T> — set-like containers (insert but not emplace_back)
-//
+// Set-like containers support insert and lack emplace_back.
 template<typename T>
 concept set_like = !is_string<T>::value && !mapping<T> && !sequence<T> && requires(T t, typename T::value_type v) {
 	t.begin();
@@ -143,10 +123,6 @@ struct is_set : std::bool_constant<set_like<T>>
 {
 };
 
-/////////////////////////////////////////////////////////////////////////////
-//
-// is_pair<T>
-//
 template<typename T>
 struct is_pair : std::false_type
 {
@@ -157,10 +133,6 @@ struct is_pair<std::pair<K, V>> : std::true_type
 {
 };
 
-/////////////////////////////////////////////////////////////////////////////
-//
-// is_duration<T>
-//
 template<typename T>
 struct is_duration : std::false_type
 {
@@ -171,10 +143,6 @@ struct is_duration<std::chrono::duration<Rep, Period>> : std::true_type
 {
 };
 
-/////////////////////////////////////////////////////////////////////////////
-//
-// is_time_point<T>
-//
 template<typename T>
 struct is_time_point : std::false_type
 {
@@ -185,20 +153,13 @@ struct is_time_point<std::chrono::time_point<Clock, Duration>> : std::true_type
 {
 };
 
-/////////////////////////////////////////////////////////////////////////////
-//
-// typed_array_trait<T> — maps C++ types to V8 TypedArray types
-//
+// Maps C++ elements to V8 TypedArray types.
 template<typename T>
 struct typed_array_trait;
 
 template<typename T>
 concept typed_array_element = requires { typename typed_array_trait<T>::type; };
 
-/////////////////////////////////////////////////////////////////////////////
-//
-// is_tuple<T>
-//
 template<typename T>
 struct is_tuple : std::false_type
 {
@@ -209,10 +170,6 @@ struct is_tuple<std::tuple<Ts...>> : std::true_type
 {
 };
 
-/////////////////////////////////////////////////////////////////////////////
-//
-// is_shared_ptr<T>
-//
 template<typename T>
 struct is_shared_ptr : std::false_type
 {
@@ -223,10 +180,6 @@ struct is_shared_ptr<std::shared_ptr<T>> : std::true_type
 {
 };
 
-/////////////////////////////////////////////////////////////////////////////
-//
-// is_optional<T>
-//
 template<typename T>
 struct is_optional : std::false_type
 {
@@ -237,10 +190,7 @@ struct is_optional<std::optional<T>> : std::true_type
 {
 };
 
-/////////////////////////////////////////////////////////////////////////////
-//
 // Function traits
-//
 template<typename F>
 struct function_traits;
 
@@ -264,15 +214,13 @@ struct function_traits<R(Args...)>
 
 // function pointer
 template<typename R, typename... Args>
-struct function_traits<R (*)(Args...)>
-	: function_traits<R(Args...)>
+struct function_traits<R (*)(Args...)> : function_traits<R(Args...)>
 {
 };
 
 // member function pointer
 template<typename C, typename R, typename... Args>
-struct function_traits<R (C::*)(Args...)>
-	: function_traits<R(C&, Args...)>
+struct function_traits<R (C::*)(Args...)> : function_traits<R(C&, Args...)>
 {
 	using class_type = C;
 	template<typename D>
@@ -281,8 +229,7 @@ struct function_traits<R (C::*)(Args...)>
 
 // const member function pointer
 template<typename C, typename R, typename... Args>
-struct function_traits<R (C::*)(Args...) const>
-	: function_traits<R(C const&, Args...)>
+struct function_traits<R (C::*)(Args...) const> : function_traits<R(C const&, Args...)>
 {
 	using class_type = C const;
 	template<typename D>
@@ -291,8 +238,7 @@ struct function_traits<R (C::*)(Args...) const>
 
 // volatile member function pointer
 template<typename C, typename R, typename... Args>
-struct function_traits<R (C::*)(Args...) volatile>
-	: function_traits<R(C volatile&, Args...)>
+struct function_traits<R (C::*)(Args...) volatile> : function_traits<R(C volatile&, Args...)>
 {
 	using class_type = C volatile;
 	template<typename D>
@@ -301,18 +247,58 @@ struct function_traits<R (C::*)(Args...) volatile>
 
 // const volatile member function pointer
 template<typename C, typename R, typename... Args>
-struct function_traits<R (C::*)(Args...) const volatile>
-	: function_traits<R(C const volatile&, Args...)>
+struct function_traits<R (C::*)(Args...) const volatile> : function_traits<R(C const volatile&, Args...)>
 {
 	using class_type = C const volatile;
 	template<typename D>
 	using pointer_type = R (D::*)(Args...) const volatile;
 };
 
+// Keep noexcept when rebinding a base method. Deducing noexcept(bool) in
+// these partial specializations crashes MSVC 14.52 for ordinary lambdas.
+template<typename R, typename... Args>
+struct function_traits<R(Args...) noexcept> : function_traits<R(Args...)>
+{
+	template<typename D>
+	using pointer_type = R (*)(Args...) noexcept;
+};
+
+template<typename R, typename... Args>
+struct function_traits<R (*)(Args...) noexcept> : function_traits<R(Args...) noexcept>
+{
+};
+
+template<typename C, typename R, typename... Args>
+struct function_traits<R (C::*)(Args...) noexcept> : function_traits<R (C::*)(Args...)>
+{
+	template<typename D>
+	using pointer_type = R (D::*)(Args...) noexcept;
+};
+
+template<typename C, typename R, typename... Args>
+struct function_traits<R (C::*)(Args...) const noexcept> : function_traits<R (C::*)(Args...) const>
+{
+	template<typename D>
+	using pointer_type = R (D::*)(Args...) const noexcept;
+};
+
+template<typename C, typename R, typename... Args>
+struct function_traits<R (C::*)(Args...) volatile noexcept> : function_traits<R (C::*)(Args...) volatile>
+{
+	template<typename D>
+	using pointer_type = R (D::*)(Args...) volatile noexcept;
+};
+
+template<typename C, typename R, typename... Args>
+struct function_traits<R (C::*)(Args...) const volatile noexcept> : function_traits<R (C::*)(Args...) const volatile>
+{
+	template<typename D>
+	using pointer_type = R (D::*)(Args...) const volatile noexcept;
+};
+
 // member object pointer
 template<typename C, typename R>
-struct function_traits<R(C::*)>
-	: function_traits<R(C&)>
+struct function_traits<R(C::*)> : function_traits<R(C&)>
 {
 	using class_type = C;
 	template<typename D>
@@ -321,8 +307,7 @@ struct function_traits<R(C::*)>
 
 // const member object pointer
 template<typename C, typename R>
-struct function_traits<const R(C::*)>
-	: function_traits<R(C const&)>
+struct function_traits<const R(C::*)> : function_traits<R(C const&)>
 {
 	using class_type = C const;
 	template<typename D>
@@ -331,8 +316,7 @@ struct function_traits<const R(C::*)>
 
 // volatile member object pointer
 template<typename C, typename R>
-struct function_traits<volatile R(C::*)>
-	: function_traits<R(C volatile&)>
+struct function_traits<volatile R(C::*)> : function_traits<R(C volatile&)>
 {
 	using class_type = C volatile;
 	template<typename D>
@@ -341,8 +325,7 @@ struct function_traits<volatile R(C::*)>
 
 // const volatile member object pointer
 template<typename C, typename R>
-struct function_traits<const volatile R(C::*)>
-	: function_traits<R(C const volatile&)>
+struct function_traits<const volatile R(C::*)> : function_traits<R(C const volatile&)>
 {
 	using class_type = C const volatile;
 	template<typename D>
@@ -353,8 +336,7 @@ struct function_traits<const volatile R(C::*)>
 template<typename F>
 struct function_traits
 {
-	static_assert(!std::is_bind_expression<F>::value,
-		"std::bind result is not supported yet");
+	static_assert(!std::is_bind_expression_v<F>, "std::bind result is not supported yet");
 
 private:
 	using callable_traits = function_traits<decltype(&F::operator())>;
@@ -387,7 +369,6 @@ inline constexpr bool is_const_member_function_v = false;
 
 template<typename F>
 requires std::is_member_function_pointer_v<F>
-inline constexpr bool is_const_member_function_v<F> =
-	std::is_const_v<typename function_traits<F>::class_type>;
+inline constexpr bool is_const_member_function_v<F> = std::is_const_v<typename function_traits<F>::class_type>;
 
 } // namespace v8pp::detail

@@ -5,7 +5,11 @@
 #include "test.hpp"
 
 #include <algorithm>
+#include <memory>
+#include <string>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 static_assert(std::is_move_constructible_v<v8pp::context_store>);
 static_assert(std::is_move_assignable_v<v8pp::context_store>);
@@ -14,6 +18,74 @@ static_assert(!std::is_copy_constructible_v<v8pp::context_store>);
 
 void test_context_store()
 {
+	{
+		auto context = make_test_context();
+		auto* isolate = context.isolate();
+		v8::HandleScope scope(isolate);
+		v8pp::context_store store(isolate);
+		auto const first = v8::Object::New(isolate);
+		auto const second = v8::Object::New(isolate);
+		check("store two different objects", store.set("first", first) && store.set("second", second));
+		v8::Local<v8::Object> a, b;
+		check("retrieve typed handles", store.get("first", a) && store.get("second", b));
+		check("typed handles remain valid in the caller's scope", a == first && b == second);
+
+		using objects = std::vector<v8::Local<v8::Object>>;
+		check("store arrays of objects", store.set("pair", objects{ first, second }) && store.set("reverse", objects{ second, first }));
+		objects pair, reverse;
+		check("retrieve arrays of handles", store.get("pair", pair) && store.get("reverse", reverse));
+		check("handles in containers survive the next read", pair == objects{ first, second } && reverse == objects{ second, first });
+	}
+
+	{
+		auto context = make_test_context();
+		auto* isolate = context.isolate();
+		v8::HandleScope scope(isolate);
+		v8pp::context_store store(isolate);
+		auto const error = context.run_script(R"(
+			const error = new Error("getter failed");
+			let writes = 0;
+			const source = { get child() { throw error; }, set child(value) { ++writes; } };
+			error
+		)");
+		check("store an object with a throwing getter", store.set("source", context.run_script("source")));
+		{
+			v8::TryCatch caught(isolate);
+			check("intermediate getter failure stops the write", !store.set("source.child.value", 42));
+			check("intermediate getter exception survives", caught.HasCaught() && caught.Exception()->StrictEquals(error));
+		}
+		check_eq("a throwing getter is not a missing path", run_script<int>(context, "writes"), 0);
+	}
+
+	{
+		auto context = make_test_context();
+		auto* isolate = context.isolate();
+		v8::HandleScope scope(isolate);
+		v8pp::context_store store(isolate);
+		auto const error = context.run_script(R"(
+			const error = new Error("blocked");
+			globalThis.before = 1;
+			Object.defineProperty(globalThis, "blocked", { get() { throw error; }, set(value) { throw error; } });
+			globalThis.after = 2;
+			error
+		)");
+		{
+			v8::TryCatch caught(isolate);
+			auto const saved = store.save_from(context.impl(), { "missing", "before", "blocked", "after" });
+			check("save_from preserves the first getter exception", caught.HasCaught() && caught.Exception()->StrictEquals(error));
+			check_eq("save_from reports only completed writes", saved, size_t{ 1 });
+		}
+		check("save_from stops after a getter throws", store.has("before") && !store.has("after"));
+		check("prepare restore values", store.set("blocked", 3) && store.set("after", 4));
+		{
+			v8::TryCatch caught(isolate);
+			auto const restored = store.restore_to(context.impl(), { "missing", "before", "blocked", "after" });
+			check("restore_to preserves the first setter exception", caught.HasCaught() && caught.Exception()->StrictEquals(error));
+			check_eq("restore_to reports only completed writes", restored, size_t{ 1 });
+		}
+		check_eq("restore_to stops after a setter throws", run_script<int>(context, "after"), 2);
+	}
+
 	{
 		struct Stored
 		{
@@ -36,8 +108,7 @@ void test_context_store()
 					source.class_("Stored", binding);
 					auto capture = std::make_shared<int>(29);
 					captured = capture;
-					source.function("savedFunction", [capture]
-						{ return *capture; });
+					source.function("savedFunction", [capture] { return *capture; });
 					source.run_script("globalThis.savedObject = new Stored();");
 					check_eq("save wrapped values", store.save_from(source.impl(), { "savedObject", "savedFunction" }), size_t(2));
 				}
@@ -183,7 +254,8 @@ void test_context_store()
 
 	// Test 7: cross-context lifecycle (the critical test)
 	{
-		v8::Isolate* isolate = v8pp::context::create_isolate();
+		auto allocator = std::unique_ptr<v8::ArrayBuffer::Allocator>(v8::ArrayBuffer::Allocator::NewDefaultAllocator());
+		v8::Isolate* isolate = v8pp::context::create_isolate(allocator.get());
 		{
 			v8::Isolate::Scope isolate_scope(isolate);
 			v8::HandleScope outer_scope(isolate);
@@ -209,9 +281,7 @@ void test_context_store()
 
 				store.restore_to(ctx.impl(), { "state", "config" });
 
-				auto state = ctx.run_script("state")->Int32Value(
-														isolate->GetCurrentContext())
-								 .FromJust();
+				auto state = ctx.run_script("state")->Int32Value(isolate->GetCurrentContext()).FromJust();
 				check_eq("restored state", state, 42);
 
 				auto config = v8pp::from_v8<std::string>(isolate, ctx.run_script("config"));
@@ -223,7 +293,8 @@ void test_context_store()
 
 	// Test 8: JS object survives context switch
 	{
-		v8::Isolate* isolate = v8pp::context::create_isolate();
+		auto allocator = std::unique_ptr<v8::ArrayBuffer::Allocator>(v8::ArrayBuffer::Allocator::NewDefaultAllocator());
+		v8::Isolate* isolate = v8pp::context::create_isolate(allocator.get());
 		{
 			v8::Isolate::Scope isolate_scope(isolate);
 			v8::HandleScope outer_scope(isolate);
@@ -251,17 +322,11 @@ void test_context_store()
 				check("obj is object", obj->IsObject());
 
 				// Set it in the new context and verify properties
-				ctx.impl()->Global()->Set(isolate->GetCurrentContext(),
-										v8pp::to_v8(isolate, "obj"), obj)
-					.FromJust();
-				auto x = ctx.run_script("obj.x")->Int32Value(
-													isolate->GetCurrentContext())
-							 .FromJust();
+				ctx.impl()->Global()->Set(isolate->GetCurrentContext(), v8pp::to_v8(isolate, "obj"), obj).FromJust();
+				auto x = ctx.run_script("obj.x")->Int32Value(isolate->GetCurrentContext()).FromJust();
 				check_eq("obj.x", x, 10);
 
-				auto y = ctx.run_script("obj.y")->Int32Value(
-													isolate->GetCurrentContext())
-							 .FromJust();
+				auto y = ctx.run_script("obj.y")->Int32Value(isolate->GetCurrentContext()).FromJust();
 				check_eq("obj.y", y, 20);
 			}
 		}
@@ -301,11 +366,11 @@ void test_context_store()
 
 		// Create an object and store a JSON deep copy
 		v8pp::context_store store(isolate);
-		v8::Local<v8::Value> obj = context.run_script("({val: 100})");
+		v8::Local<v8::Value> obj = context.run_script("globalThis.original = {nested: {val: 100}}");
 		check("set_json", store.set_json("data", obj));
 
 		// Modify the original
-		context.run_script("// original is separate, store has its own copy");
+		context.run_script("original.nested.val = 200");
 
 		// Retrieve the deep copy
 		v8::Local<v8::Value> copy;
@@ -313,10 +378,13 @@ void test_context_store()
 		check("copy is object", copy->IsObject());
 
 		// Verify the copy has the original value
-		context.impl()->Global()->Set(isolate->GetCurrentContext(),
-									v8pp::to_v8(isolate, "copy"), copy)
-			.FromJust();
-		check_eq("json copy value", run_script<int>(context, "copy.val"), 100);
+		context.value("copy", copy);
+		check_eq("set_json snapshots nested values", run_script<int>(context, "copy.nested.val"), 100);
+		context.run_script("copy.nested.val = 300");
+		int stored = 0;
+		check("get_json leaves stored values independent", store.get("data.nested.val", stored) && stored == 100);
+		check("non-JSON values do not replace the previous snapshot",
+			!store.set_json("data", v8::Undefined(isolate)) && store.get("data.nested.val", stored) && stored == 100);
 	}
 
 	// Test 11: move semantics
@@ -329,6 +397,7 @@ void test_context_store()
 		store1.set<int>("key", 42);
 
 		v8pp::context_store store2(std::move(store1));
+		// NOLINTNEXTLINE(bugprone-use-after-move) Verify the documented empty state.
 		check("moved-from isolate", store1.isolate() == nullptr);
 		check("moved-to isolate", store2.isolate() == isolate);
 		check("moved-to impl", !store2.impl().IsEmpty());
@@ -340,7 +409,8 @@ void test_context_store()
 
 	// Test 12: store outlives multiple contexts
 	{
-		v8::Isolate* isolate = v8pp::context::create_isolate();
+		auto allocator = std::unique_ptr<v8::ArrayBuffer::Allocator>(v8::ArrayBuffer::Allocator::NewDefaultAllocator());
+		v8::Isolate* isolate = v8pp::context::create_isolate(allocator.get());
 		{
 			v8::Isolate::Scope isolate_scope(isolate);
 			v8::HandleScope outer_scope(isolate);

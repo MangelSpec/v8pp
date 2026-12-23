@@ -49,6 +49,22 @@ void test_json()
 	v = v8pp::json_parse(isolate, "blah-blah");
 	check("parse error", v->IsNativeError());
 
+	{
+		auto const error = context.run_script(R"(
+			const failure = new Error("cannot read property");
+			let laterReads = 0;
+			const source = { get first() { throw failure; }, get second() { ++laterReads; return 2; } };
+			failure
+		)");
+		auto const source = context.run_script("source").As<v8::Object>();
+		{
+			v8::TryCatch caught(isolate);
+			v8pp::json_object(isolate, source);
+			check("json_object preserves a throwing getter's exception", caught.HasCaught() && caught.Exception()->StrictEquals(error));
+		}
+		check_eq("json_object stops calling getters after an exception", run_script<int>(context, "laterReads"), 0);
+	}
+
 	// Phase 1a/1b crash safety: Stringify with circular reference should return empty, not crash
 	{
 		v8::TryCatch try_catch(isolate);

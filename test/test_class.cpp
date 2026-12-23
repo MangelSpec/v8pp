@@ -8,6 +8,25 @@
 
 #include <type_traits>
 
+namespace {
+
+struct class_constant
+{
+	void (*on_convert)(v8::Isolate*);
+};
+
+} // namespace
+
+template<>
+struct v8pp::convert<class_constant>
+{
+	static v8::Local<v8::Value> to_v8(v8::Isolate* isolate, class_constant value)
+	{
+		value.on_convert(isolate);
+		return v8pp::to_v8(isolate, 42);
+	}
+};
+
 struct Xbase
 {
 	char c = 'X';
@@ -32,10 +51,7 @@ struct Xbase
 	int fun1(int x) { return var + x; }
 	float fun2(float x) const { return var + x; }
 
-	std::string fun3(std::string const& x) volatile
-	{
-		return x + std::to_string(var);
-	}
+	std::string fun3(std::string const& x) volatile { return x + std::to_string(var); }
 
 	std::vector<std::string> fun4(std::vector<std::string> x) const volatile
 	{
@@ -62,15 +78,16 @@ struct X : Xbase
 template<typename Traits, typename X_ptr = typename v8pp::class_<X, Traits>::object_pointer_type>
 static X_ptr create_X(v8::FunctionCallbackInfo<v8::Value> const& args)
 {
-	X_ptr x = Traits::template create<X>();
-	switch (args.Length())
+	if (args.Length() == 2)
 	{
-	case 1:
-		x->var = v8pp::from_v8<int>(args.GetIsolate(), args[0]);
-		break;
-	case 2:
 		throw std::runtime_error("C++ exception");
-	case 3:
+	}
+	int const value = args.Length() == 1 ? v8pp::from_v8<int>(args.GetIsolate(), args[0]) : 1;
+	X_ptr x = Traits::template create<X>();
+	x->var = value;
+	if (args.Length() == 3)
+	{
+		// Return an owned result with a pending exception to exercise factory rollback.
 		v8pp::throw_ex(args.GetIsolate(), "JS exception");
 	}
 	return x;
@@ -108,25 +125,25 @@ void external_set3(X& x, v8::Local<v8::Name>, v8::Local<v8::Value> value, v8::Pr
 
 struct Y : X
 {
-	static int instance_count;
+	inline static int instance_count = 0;
 
 	explicit Y(int x)
 	{
 		var = x;
 		++instance_count;
 	}
+	Y(Y const&) = delete;
+	Y& operator=(Y const&) = delete;
 	~Y() { --instance_count; }
 
 	int useX(X& x) { return var + x.var; }
 
 	template<typename Traits, typename X_ptr = typename v8pp::class_<X, Traits>::object_pointer_type>
-	int useX_ptr(X_ptr x)
+	int useX_ptr(X_ptr const& x)
 	{
 		return var + x->var;
 	}
 };
-
-int Y::instance_count = 0;
 
 struct Z
 {
@@ -137,7 +154,10 @@ static int extern_fun(v8::FunctionCallbackInfo<v8::Value> const& args)
 {
 	int x = args[0]->Int32Value(args.GetIsolate()->GetCurrentContext()).FromJust();
 	auto self = v8pp::class_<X, Traits>::unwrap_object(args.GetIsolate(), args.This());
-	if (self) x += self->var;
+	if (self)
+	{
+		x += self->var;
+	}
 	return x;
 }
 
@@ -154,8 +174,6 @@ void get_rprop_direct(v8::Local<v8::Name>, v8::PropertyCallbackInfo<v8::Value> c
 template<typename Traits>
 void test_class_()
 {
-	Y::instance_count = 0;
-
 	auto context = make_test_context();
 	v8::Isolate* isolate = context.isolate();
 	v8::HandleScope scope(isolate);
@@ -178,23 +196,17 @@ void test_class_()
 	};
 
 	v8pp::class_<X, Traits> X_class(isolate, X_dtor);
-	X_class
-		.ctor(&create_X<Traits>)
+	X_class.ctor(&create_X<Traits>)
 		.template ctor<v8::FunctionCallbackInfo<v8::Value> const&>(X_ctor)
 		.const_("konst", 99)
 		.var("var", &X::var)
-		// TODO: static property definition works only at the end of class_ declaration!
-		//.static_("my_static_var", 1)
-		//.static_("my_static_const_var", 42, true)
 		.property("rprop", &X::get)
 		.property("wprop", &X::get, &X::set)
 		.property("wprop2", static_cast<x_prop_get>(&X::prop), static_cast<x_prop_set>(&X::prop))
-		.property("prop", [](X const& x) mutable
-			{ return x.var; }, [](X& x, int n)
-			{ x.var = n; })
-		.property("prop2", [](X const& x)
-			{ return x.var; }, [](X& x, int n) mutable
-			{ x.var = n; })
+		.property(
+			"prop", [](X const& x) mutable { return x.var; }, [](X& x, int n) { x.var = n; })
+		.property(
+			"prop2", [](X const& x) { return x.var; }, [](X& x, int n) mutable { x.var = n; })
 		.property("rprop_external1", &external_get1)
 		.property("rprop_external2", &external_get2)
 		.property("wprop_external1", &external_get1, &external_set1)
@@ -211,10 +223,10 @@ void test_class_()
 		.function("fun3", &X::fun3)
 		.function("fun4", &X::fun4)
 		.function("static_fun", &X::static_fun)
-		.function("static_lambda", [](int x)
-			{ return x + 3; })
+		.function("static_lambda", [](int x) { return x + 3; })
 		.function("extern_fun", &extern_fun<Traits>)
 		.function("toJSON", &X::to_json)
+		// static_ materializes the constructor, so finish the template first.
 		.static_("my_static_var", 1)
 		.static_("my_static_const_var", 42, true);
 
@@ -224,39 +236,30 @@ void test_class_()
 	static_assert(!std::is_copy_constructible_v<decltype(X_class)>);
 
 	v8pp::class_<Y, Traits> Y_class(isolate);
-	Y_class
-		.template inherit<X>()
-		.template ctor<int>()
-		.function("useX", &Y::useX)
-		.function("useX_ptr", &Y::useX_ptr<Traits>);
+	Y_class.template inherit<X>().template ctor<int>().function("useX", &Y::useX).function("useX_ptr", &Y::useX_ptr<Traits>);
 
 	auto Y_class_find = v8pp::class_<Y, Traits>::extend(isolate);
-	Y_class_find.function("toJSON", [](const v8::FunctionCallbackInfo<v8::Value>& args)
+	Y_class_find.function("toJSON",
+		[](const v8::FunctionCallbackInfo<v8::Value>& args)
 		{
-		bool const with_functions = true;
-		args.GetReturnValue().Set(v8pp::json_object(args.GetIsolate(), args.This(), with_functions)); });
+			bool const with_functions = true;
+			args.GetReturnValue().Set(v8pp::json_object(args.GetIsolate(), args.This(), with_functions));
+		});
 
-	check_ex<std::runtime_error>("already wrapped class X", [isolate]()
-		{ v8pp::class_<X, Traits> X_class(isolate); });
-	check_ex<std::runtime_error>("already inherited class X", [&Y_class]()
-		{ Y_class.template inherit<X>(); });
-	check_ex<std::runtime_error>("unwrapped class Z", [isolate]()
-		{ v8pp::class_<Z, Traits>::find_object(isolate, nullptr); });
+	check_ex<std::runtime_error>("already wrapped class X", [isolate]() { v8pp::class_<X, Traits> X_class(isolate); });
+	check_ex<std::runtime_error>("already inherited class X", [&Y_class]() { Y_class.template inherit<X>(); });
+	check_ex<std::runtime_error>("unwrapped class Z", [isolate]() { v8pp::class_<Z, Traits>::find_object(isolate, nullptr); });
 
-	context
-		.class_("X", X_class)
-		.class_("Y", Y_class);
+	context.class_("X", X_class).class_("Y", Y_class);
 
 	check_eq("C++ exception from X ctor",
-		run_script<std::string>(context, "ret = ''; try { new X(1, 2); } catch(err) { ret = err.message; } ret"),
-		"C++ exception");
+		run_script<std::string>(context, "ret = ''; try { new X(1, 2); } catch(err) { ret = err.message; } ret"), "C++ exception");
 	{
 		v8::TryCatch try_catch(context.isolate());
 		check("Unhandled C++ exception from X ctor", context.run_script("x = new X(1, 2); x").IsEmpty());
 	}
 	check_eq("V8 exception from X ctor",
-		run_script<std::string>(context, "ret = ''; try { new X(1, 2, 3); } catch(err) { ret = err.message; } ret"),
-		"JS exception");
+		run_script<std::string>(context, "ret = ''; try { new X(1, 2, 3); } catch(err) { ret = err.message; } ret"), "JS exception");
 	{
 		v8::TryCatch try_catch(context.isolate());
 		check("Unhandled V8 exception from X ctor", context.run_script("x = new X(1, 2, 3); x").IsEmpty());
@@ -280,8 +283,7 @@ void test_class_()
 	check_eq("X::fun1(1)", run_script<int>(context, "x = new X(); x.fun1(1)"), 2);
 	check_eq("X::fun2(2)", run_script<float>(context, "x = new X(); x.fun2(2)"), 3);
 	check_eq("X::fun3(str)", run_script<std::string>(context, "x = new X(); x.fun3('str')"), "str1");
-	check_eq("X::fun4([foo, bar])",
-		run_script<std::vector<std::string>>(context, "x = new X(); x.fun4(['foo', 'bar'])"),
+	check_eq("X::fun4([foo, bar])", run_script<std::vector<std::string>>(context, "x = new X(); x.fun4(['foo', 'bar'])"),
 		std::vector<std::string>{ { "foo", "bar", "1" } });
 	check_eq("X::static_fun(1)", run_script<int>(context, "X.static_fun(1)"), 1);
 	check_eq("X::static_lambda(1)", run_script<int>(context, "X.static_lambda(1)"), 4);
@@ -292,14 +294,12 @@ void test_class_()
 	check_eq("X::my_static_var", run_script<int>(context, "X.my_static_var"), 1);
 	check_eq("X::my_static_var after assign", run_script<int>(context, "X.my_static_var = 123; X.my_static_var"), 123);
 
-	check_ex<std::runtime_error>("call method with invalid instance", [&context]()
-		{ run_script<int>(context, "x = new X(); f = x.fun1; f(1)"); });
+	check_ex<std::runtime_error>(
+		"call method with invalid instance", [&context]() { run_script<int>(context, "x = new X(); f = x.fun1; f(1)"); });
 
 	// Crash safety: method call on plain object via .call() should throw JS error, not crash
 	check_eq("method call on plain object via .call()",
-		run_script<std::string>(context,
-			"try { x = new X(); x.fun1.call({}, 1); 'no error'; } catch(e) { 'caught'; }"),
-		"caught");
+		run_script<std::string>(context, "try { x = new X(); x.fun1.call({}, 1); 'no error'; } catch(e) { 'caught'; }"), "caught");
 
 #if V8_MAJOR_VERSION > 12 || (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION >= 9)
 	check("X prototype has native getter and setter descriptors", run_script<bool>(context, R"(
@@ -313,21 +313,16 @@ void test_class_()
 	check("X descriptor control has a registered receiver", bool(counted_x));
 	check_eq("descriptor lookup does not call the getter", counted_x->getter_calls, 0);
 	check_eq("prototype getter called on a genuine X", run_script<int>(context, "readDescriptor.get.call(x)"), 7);
-	check("prototype setter called on a genuine X",
-		run_script<bool>(context, "writeDescriptor.set.call(x, 9) === undefined"));
+	check("prototype setter called on a genuine X", run_script<bool>(context, "writeDescriptor.set.call(x, 9) === undefined"));
 	check_eq("prototype setter writes to the native X", counted_x->var, 9);
 	check_eq("prototype getter dispatch count", counted_x->getter_calls, 1);
 	check_eq("prototype setter dispatch count", counted_x->setter_calls, 1);
 
 	check_eq("property read on non-wrapped object",
-		run_script<std::string>(context,
-			"try { readDescriptor.get.call({}); 'no error'; } catch(e) { 'caught'; }"),
-		"caught");
+		run_script<std::string>(context, "try { readDescriptor.get.call({}); 'no error'; } catch(e) { 'caught'; }"), "caught");
 
 	check_eq("property write on non-wrapped object",
-		run_script<std::string>(context,
-			"try { writeDescriptor.set.call({}, 42); 'no error'; } catch(e) { 'caught'; }"),
-		"caught");
+		run_script<std::string>(context, "try { writeDescriptor.set.call({}, 42); 'no error'; } catch(e) { 'caught'; }"), "caught");
 #endif
 
 	// Crash safety: deep prototype chain beyond depth limit should not hang
@@ -344,14 +339,14 @@ void test_class_()
 	// Crash safety: inheritance chain unwrap still works
 	check_eq("inheritance unwrap", run_script<int>(context, "y = new Y(5); y.fun1(10)"), 15);
 
-	check_eq("JSON.stringify(X)",
-		run_script<std::string>(context, "JSON.stringify({'obj': new X(10), 'arr': [new X(11), new X(12)] })"),
+	check_eq("JSON.stringify(X)", run_script<std::string>(context, "JSON.stringify({'obj': new X(10), 'arr': [new X(11), new X(12)] })"),
 		R"({"obj":{"key":"obj","var":10},"arr":[{"key":"0","var":11},{"key":"1","var":12}]})");
 
 	// Use order-independent comparison since V8 property enumeration order
 	// on prototype templates varies across V8 versions
 	check_eq("JSON.stringify(Y)",
-		run_script<bool>(context, R"(
+		run_script<bool>(context,
+			R"(
 			(function() {
 				var s = JSON.stringify({'obj': new Y(10), 'arr': [new Y(11), new Y(12)]});
 				var r = JSON.parse(s);
@@ -359,9 +354,9 @@ void test_class_()
 					'rprop_external1','rprop_external2',
 					'wprop_external1','wprop_external2')"
 #if V8_MAJOR_VERSION < 12 || (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION < 9)
-								  R"(,'rprop_direct','rprop_external3','wprop_external3')"
+			R"(,'rprop_direct','rprop_external3','wprop_external3')"
 #endif
-								  R"(];
+			R"(];
 				var fns = ['fun1','fun2','fun3','fun4','static_fun','static_lambda',
 					'extern_fun','useX','useX_ptr','toJSON'];
 				function check(o, v) {
@@ -417,8 +412,7 @@ void test_class_()
 	check("unref y3_obj", v8pp::to_v8(isolate, y3).IsEmpty());
 	y3_obj.Clear();
 
-	context.isolate()->RequestGarbageCollectionForTesting(
-		v8::Isolate::GarbageCollectionType::kFullGarbageCollection);
+	context.isolate()->RequestGarbageCollectionForTesting(v8::Isolate::GarbageCollectionType::kFullGarbageCollection);
 	v8pp::detail::drain_native_destructions(isolate);
 
 	bool constexpr use_shared_ptr = std::same_as<Traits, v8pp::shared_ptr_traits>;
@@ -433,6 +427,7 @@ void test_class_()
 	v8pp::class_<Y, Traits>::destroy(isolate);
 	check_eq("Y count after class_<Y>::destroy", Y::instance_count,
 		1 + 2 * use_shared_ptr); // y1 + (y2 + y3 when use_shared_ptr)
+	Traits::destroy(y1);
 }
 
 template<typename Traits>
@@ -442,8 +437,7 @@ void test_multiple_inheritance()
 	{
 		char a = 'A';
 		int x;
-		A()
-			: x(1) {}
+		A() : x(1) {}
 		int f() { return x; }
 		void set_f(int v) { x = v; }
 
@@ -454,20 +448,19 @@ void test_multiple_inheritance()
 	{
 		char b = 'B';
 		int x;
-		B()
-			: x(2) {}
+		B() : x(2) {}
 		int g() { return x; }
 		void set_g(int v) { x = v; }
 
 		int z() const { return x; }
 	};
 
-	struct C : A
+	struct C
+		: A
 		, B
 	{
 		int x;
-		C()
-			: x(3) {}
+		C() : x(3) {}
 		int h() { return x; }
 		void set_h(int v) { x = v; }
 
@@ -479,14 +472,10 @@ void test_multiple_inheritance()
 	v8::HandleScope scope(isolate);
 
 	v8pp::class_<B, Traits> B_class(isolate);
-	B_class
-		.var("xB", &B::x)
-		.function("zB", &B::z)
-		.function("g", &B::g);
+	B_class.var("xB", &B::x).function("zB", &B::z).function("g", &B::g).const_property("initialB", &B::x);
 
 	v8pp::class_<C, Traits> C_class(isolate);
-	C_class
-		.template inherit<B>()
+	C_class.template inherit<B>()
 		.template ctor<>()
 		.var("xA", &A::x)
 		.var("xC", &C::x)
@@ -514,6 +503,30 @@ void test_multiple_inheritance()
 
 	check_eq("rproperties", run_script<int>(context, "c = new C(); c.rF + c.rG + c.rH"), 1 + 2 + 3);
 	check_eq("rwproperties", run_script<int>(context, "c = new C(); c.F = 100; c.G = 200; c.H = 300; c.F + c.G + c.H"), 100 + 200 + 300);
+
+	struct D : C
+	{
+	};
+	using Binding = v8pp::class_<D, Traits>;
+	Binding D_class(isolate);
+	D_class.template inherit<C>();
+	auto const wrapper = Binding::create_object(isolate);
+	context.value("d", wrapper);
+	check("indirect base adjustment for constants, fields and methods",
+		run_script<bool>(context, "d.xB = 42; d.initialB === 2 && d.g() === 42 && d.xA === 1 && d.xC === 3"));
+	auto derived = Binding::unwrap_object(isolate, wrapper);
+	auto base = v8pp::class_<B, Traits>::unwrap_object(isolate, wrapper);
+	check("unwrapping preserves the adjusted base address", derived && base && &*base == static_cast<B*>(&*derived));
+	Binding::destroy_object(isolate, derived);
+	check("retiring a derived wrapper invalidates inherited receivers", !v8pp::class_<B, Traits>::unwrap_object(isolate, wrapper));
+	if constexpr (std::same_as<Traits, v8pp::shared_ptr_traits>)
+	{
+		std::weak_ptr<D> const lifetime = derived;
+		derived.reset();
+		check("the base alias keeps the derived object alive", !lifetime.expired() && base->x == 42);
+		base.reset();
+		check("releasing the last base alias releases the derived owner", lifetime.expired());
+	}
 }
 
 template<typename Traits>
@@ -552,8 +565,7 @@ void test_auto_wrap_objects()
 	struct X
 	{
 		int x;
-		explicit X(int x)
-			: x(x) {}
+		explicit X(int x) : x(x) {}
 		int get_x() const { return x; }
 	};
 
@@ -562,10 +574,7 @@ void test_auto_wrap_objects()
 	v8::HandleScope scope(isolate);
 
 	v8pp::class_<X, Traits> X_class(isolate);
-	X_class
-		.template ctor<int>()
-		.auto_wrap_objects(true)
-		.property("x", &X::get_x);
+	X_class.template ctor<int>().auto_wrap_objects(true).property("x", &X::get_x);
 
 	auto f = [](int x)
 	{
@@ -586,8 +595,7 @@ void test_ctor_factory_defaults()
 		int height;
 		std::string label;
 
-		Widget(int w, int h, std::string l)
-			: width(w), height(h), label(std::move(l)) {}
+		Widget(int w, int h, std::string l) : width(w), height(h), label(std::move(l)) {}
 	};
 
 	auto context = make_test_context();
@@ -595,15 +603,13 @@ void test_ctor_factory_defaults()
 	v8::HandleScope scope(isolate);
 
 	// Factory function that returns the right pointer type
-	auto make_widget = [](int w, int h, std::string label)
-		-> typename Traits::template object_pointer_type<Widget>
+	auto make_widget = [](int w, int h, std::string label) -> typename Traits::template object_pointer_type<Widget>
 	{
 		return Traits::template create<Widget>(w, h, std::move(label));
 	};
 
 	v8pp::class_<Widget, Traits> widget_class(isolate);
-	widget_class
-		.ctor(make_widget, v8pp::defaults(100, 200, std::string("untitled")))
+	widget_class.ctor(make_widget, v8pp::defaults(100, 200, std::string("untitled")))
 		.var("width", &Widget::width)
 		.var("height", &Widget::height)
 		.var("label", &Widget::label);
@@ -611,28 +617,20 @@ void test_ctor_factory_defaults()
 	context.class_("Widget", widget_class);
 
 	// All defaults
-	check_eq("ctor factory+defaults: 0 args width",
-		run_script<int>(context, "w = new Widget(); w.width"), 100);
-	check_eq("ctor factory+defaults: 0 args height",
-		run_script<int>(context, "w.height"), 200);
-	check_eq("ctor factory+defaults: 0 args label",
-		run_script<std::string>(context, "w.label"), "untitled");
+	check_eq("ctor factory+defaults: 0 args width", run_script<int>(context, "w = new Widget(); w.width"), 100);
+	check_eq("ctor factory+defaults: 0 args height", run_script<int>(context, "w.height"), 200);
+	check_eq("ctor factory+defaults: 0 args label", run_script<std::string>(context, "w.label"), "untitled");
 
 	// Partial defaults
-	check_eq("ctor factory+defaults: 1 arg",
-		run_script<int>(context, "w = new Widget(50); w.width"), 50);
-	check_eq("ctor factory+defaults: 1 arg height default",
-		run_script<int>(context, "w.height"), 200);
+	check_eq("ctor factory+defaults: 1 arg", run_script<int>(context, "w = new Widget(50); w.width"), 50);
+	check_eq("ctor factory+defaults: 1 arg height default", run_script<int>(context, "w.height"), 200);
 
 	// Two args
-	check_eq("ctor factory+defaults: 2 args",
-		run_script<int>(context, "w = new Widget(10, 20); w.width + w.height"), 30);
-	check_eq("ctor factory+defaults: 2 args label default",
-		run_script<std::string>(context, "w.label"), "untitled");
+	check_eq("ctor factory+defaults: 2 args", run_script<int>(context, "w = new Widget(10, 20); w.width + w.height"), 30);
+	check_eq("ctor factory+defaults: 2 args label default", run_script<std::string>(context, "w.label"), "untitled");
 
 	// All args
-	check_eq("ctor factory+defaults: all args",
-		run_script<std::string>(context, "w = new Widget(1, 2, 'hello'); w.label"), "hello");
+	check_eq("ctor factory+defaults: all args", run_script<std::string>(context, "w = new Widget(1, 2, 'hello'); w.label"), "hello");
 }
 
 template<typename Traits>
@@ -643,12 +641,9 @@ void test_ctor_multi_dispatch()
 		int kind; // 0 = default, 1 = from radius, 2 = from w,h
 		int a, b;
 
-		Shape()
-			: kind(0), a(0), b(0) {}
-		Shape(int radius)
-			: kind(1), a(radius), b(radius) {}
-		Shape(int w, int h)
-			: kind(2), a(w), b(h) {}
+		Shape() : kind(0), a(0), b(0) {}
+		Shape(int radius) : kind(1), a(radius), b(radius) {}
+		Shape(int w, int h) : kind(2), a(w), b(h) {}
 	};
 
 	auto context = make_test_context();
@@ -671,35 +666,24 @@ void test_ctor_multi_dispatch()
 	};
 
 	v8pp::class_<Shape, Traits> shape_class(isolate);
-	shape_class
-		.ctor(make_default, make_circle, make_rect)
-		.var("kind", &Shape::kind)
-		.var("a", &Shape::a)
-		.var("b", &Shape::b);
+	shape_class.ctor(make_default, make_circle, make_rect).var("kind", &Shape::kind).var("a", &Shape::a).var("b", &Shape::b);
 
 	context.class_("Shape", shape_class);
 
 	// 0 args → make_default
-	check_eq("ctor multi-dispatch: 0 args",
-		run_script<int>(context, "s = new Shape(); s.kind"), 0);
+	check_eq("ctor multi-dispatch: 0 args", run_script<int>(context, "s = new Shape(); s.kind"), 0);
 
 	// 1 arg → make_circle
-	check_eq("ctor multi-dispatch: 1 arg kind",
-		run_script<int>(context, "s = new Shape(5); s.kind"), 1);
-	check_eq("ctor multi-dispatch: 1 arg radius",
-		run_script<int>(context, "s.a"), 5);
+	check_eq("ctor multi-dispatch: 1 arg kind", run_script<int>(context, "s = new Shape(5); s.kind"), 1);
+	check_eq("ctor multi-dispatch: 1 arg radius", run_script<int>(context, "s.a"), 5);
 
 	// 2 args → make_rect
-	check_eq("ctor multi-dispatch: 2 args kind",
-		run_script<int>(context, "s = new Shape(10, 20); s.kind"), 2);
-	check_eq("ctor multi-dispatch: 2 args w+h",
-		run_script<int>(context, "s.a + s.b"), 30);
+	check_eq("ctor multi-dispatch: 2 args kind", run_script<int>(context, "s = new Shape(10, 20); s.kind"), 2);
+	check_eq("ctor multi-dispatch: 2 args w+h", run_script<int>(context, "s.a + s.b"), 30);
 
 	// No match → error
 	check_eq("ctor multi-dispatch: no match",
-		run_script<std::string>(context,
-			"try { new Shape(1,2,3); 'no error'; } catch(e) { 'caught'; }"),
-		"caught");
+		run_script<std::string>(context, "try { new Shape(1,2,3); 'no error'; } catch(e) { 'caught'; }"), "caught");
 }
 
 template<typename Traits>
@@ -710,10 +694,8 @@ void test_ctor_multi_dispatch_with_defaults()
 		int mode;
 		std::string name;
 
-		Config()
-			: mode(0), name("default") {}
-		Config(int m, std::string n)
-			: mode(m), name(std::move(n)) {}
+		Config() : mode(0), name("default") {}
+		Config(int m, std::string n) : mode(m), name(std::move(n)) {}
 	};
 
 	auto context = make_test_context();
@@ -731,27 +713,21 @@ void test_ctor_multi_dispatch_with_defaults()
 	};
 
 	v8pp::class_<Config, Traits> config_class(isolate);
-	config_class
-		.ctor(make_default,
-			v8pp::with_defaults(make_full, v8pp::defaults(42, std::string("auto"))))
+	config_class.ctor(make_default, v8pp::with_defaults(make_full, v8pp::defaults(42, std::string("auto"))))
 		.var("mode", &Config::mode)
 		.var("name", &Config::name);
 
 	context.class_("Config", config_class);
 
 	// 0 args → make_default (exact match wins over make_full with all defaults)
-	check_eq("ctor multi+defaults: 0 args",
-		run_script<int>(context, "c = new Config(); c.mode"), 0);
+	check_eq("ctor multi+defaults: 0 args", run_script<int>(context, "c = new Config(); c.mode"), 0);
 
 	// 1 arg → make_full with 1 default
-	check_eq("ctor multi+defaults: 1 arg mode",
-		run_script<int>(context, "c = new Config(7); c.mode"), 7);
-	check_eq("ctor multi+defaults: 1 arg name default",
-		run_script<std::string>(context, "c.name"), "auto");
+	check_eq("ctor multi+defaults: 1 arg mode", run_script<int>(context, "c = new Config(7); c.mode"), 7);
+	check_eq("ctor multi+defaults: 1 arg name default", run_script<std::string>(context, "c.name"), "auto");
 
 	// 2 args → make_full with no defaults
-	check_eq("ctor multi+defaults: 2 args",
-		run_script<std::string>(context, "c = new Config(99, 'custom'); c.name"), "custom");
+	check_eq("ctor multi+defaults: 2 args", run_script<std::string>(context, "c = new Config(99, 'custom'); c.name"), "custom");
 }
 
 template<typename Traits>
@@ -760,8 +736,7 @@ void test_failed_ctor_factory()
 	struct Item
 	{
 		int value;
-		explicit Item(int value)
-			: value(value) {}
+		explicit Item(int value) : value(value) {}
 	};
 
 	auto context = make_test_context();
@@ -771,7 +746,10 @@ void test_failed_ctor_factory()
 
 	auto factory = [](v8::FunctionCallbackInfo<v8::Value> const& args) -> typename item_class::object_pointer_type
 	{
-		if (!args.Length()) return {};
+		if (!args.Length())
+		{
+			return {};
+		}
 		if (args[0]->IsObject())
 		{
 			args.GetIsolate()->ThrowException(args[0]);
@@ -807,8 +785,7 @@ void test_failed_ctor_factory()
 	)"));
 	check("throwing constructor does not register nullptr",
 		item_class::find_object(isolate, typename item_class::object_const_pointer_type{}).IsEmpty());
-	check_eq("valid construction after failed factories",
-		run_script<int>(context, "new Item(42).value"), 42);
+	check_eq("valid construction after failed factories", run_script<int>(context, "new Item(42).value"), 42);
 }
 
 template<typename Traits>
@@ -817,45 +794,56 @@ void test_dispatch_regressions()
 	struct Item
 	{
 		int value;
-		explicit Item(int value)
-			: value(value) {}
+		explicit Item(int value) : value(value) {}
 	};
 	auto context = make_test_context();
 	auto* isolate = context.isolate();
 	v8::HandleScope scope(isolate);
 	using Pointer = typename Traits::template object_pointer_type<Item>;
 	v8pp::class_<Item, Traits> binding(isolate);
-	binding.ctor([count = 0](int) mutable -> Pointer
-			   { return Traits::template create<Item>(++count); }, v8pp::defaults(0))
+	binding.ctor([count = 0](int) mutable -> Pointer { return Traits::template create<Item>(++count); }, v8pp::defaults(0))
 		.var("value", &Item::value);
 	context.class_("DispatchItem", binding);
 	check_eq("typed factory retains mutable state", run_script<int>(context, "new DispatchItem(); new DispatchItem().value"), 2);
 
-	binding.ctor(v8pp::with_defaults([count = 0](int value) mutable -> Pointer
-					 { return Traits::template create<Item>(value + ++count); }, v8pp::defaults(10)),
-		[](int, int) -> Pointer
-		{ return Traits::template create<Item>(-1); });
+	binding.ctor(v8pp::with_defaults([count = 0](int value) mutable -> Pointer { return Traits::template create<Item>(value + ++count); },
+					 v8pp::defaults(10)),
+		[](int, int) -> Pointer { return Traits::template create<Item>(-1); });
 	check_eq("constructor overload uses explicit undefined default", run_script<int>(context, "new DispatchItem(undefined).value"), 11);
 	check_eq("constructor overload retains mutable state", run_script<int>(context, "new DispatchItem().value"), 12);
 
 	int fallback_calls = 0;
-	binding.ctor([](int) -> Pointer
-		{ throw std::runtime_error("selected constructor failure"); },
+	binding.ctor(
+		[](int value) -> Pointer
+		{
+			if (value == 1)
+			{
+				throw std::runtime_error("selected constructor failure");
+			}
+			return Traits::template create<Item>(value);
+		},
 		[&fallback_calls](double) -> Pointer
-		{ ++fallback_calls; return Traits::template create<Item>(-1); });
-	check_eq("selected constructor failure propagates", run_script<std::string>(context, "try { new DispatchItem(1); 'missing'; } catch (e) { e.message; }"), "selected constructor failure");
+		{
+			++fallback_calls;
+			return Traits::template create<Item>(-1);
+		});
+	check_eq("selected constructor failure propagates",
+		run_script<std::string>(context, "try { new DispatchItem(1); 'missing'; } catch (e) { e.message; }"),
+		"selected constructor failure");
 	check_eq("constructor body failure prevents fallback", fallback_calls, 0);
+	check_eq("the same constructor still accepts valid input", run_script<int>(context, "new DispatchItem(42).value"), 42);
 
-	binding.ctor([](std::string) -> Pointer
-		{ return Traits::template create<Item>(1); }, v8pp::defaults());
+	binding.ctor([](std::string const&) -> Pointer { return Traits::template create<Item>(1); }, v8pp::defaults());
 	check("typed constructor preserves original conversion exception", run_script<bool>(context, R"(
 		(() => { const original = {}; try { new DispatchItem({ toString() { throw original; } }); }
 		catch (e) { return e === original; } return false; })()
 	)"));
-	binding.ctor([](std::string) -> Pointer
-		{ return Traits::template create<Item>(1); },
+	binding.ctor([](std::string const&) -> Pointer { return Traits::template create<Item>(1); },
 		[&fallback_calls](v8::Local<v8::Value>) -> Pointer
-		{ ++fallback_calls; return Traits::template create<Item>(2); });
+		{
+			++fallback_calls;
+			return Traits::template create<Item>(2);
+		});
 	check("overloaded constructor preserves original conversion exception", run_script<bool>(context, R"(
 		(() => { const original = {}; try { new DispatchItem({ toString() { throw original; } }); }
 		catch (e) { return e === original; } return false; })()
@@ -874,14 +862,16 @@ void test_static_isolate_property()
 	v8::HandleScope scope(isolate);
 	int value = 0;
 	v8pp::class_<Item> binding(isolate);
-	binding.ctor<>().property("value", [&value](v8::Isolate*)
-						{ return value; }, [&value](v8::Isolate*, int next)
-						{ value = next; })
+	binding.ctor<>()
+		.property(
+			"value", [&value](v8::Isolate*) { return value; }, [&value](v8::Isolate*, int next) { value = next; })
 		.var("text", &Item::text)
-		.property("converted", []()
-			{ return std::string{}; }, [](std::string) {});
+		.property("converted", []() { return std::string{}; }, [](std::string const&) {});
 	context.class_("StaticPropertyItem", binding);
-	check_eq("static isolate-aware property setter converts its value", run_script<int>(context, "var staticPropertyItem = new StaticPropertyItem(); staticPropertyItem.value = 42; staticPropertyItem.value"), 42);
+	check_eq("static isolate-aware property setter converts its value",
+		run_script<int>(
+			context, "var staticPropertyItem = new StaticPropertyItem(); staticPropertyItem.value = 42; staticPropertyItem.value"),
+		42);
 	check("class member setter preserves original conversion exception", run_script<bool>(context, R"(
 		(() => { const original = {}; try { staticPropertyItem.text = { toString() { throw original; } }; }
 		catch (e) { return e === original; } return false; })()
@@ -906,9 +896,13 @@ void test_retired_receiver()
 	auto native = std::make_shared<Item>();
 	Pointer ptr;
 	if constexpr (std::same_as<Traits, v8pp::raw_ptr_traits>)
+	{
 		ptr = native.get();
+	}
 	else
+	{
 		ptr = native;
+	}
 	auto context = make_test_context();
 	auto* isolate = context.isolate();
 	v8::HandleScope scope(isolate);
@@ -940,6 +934,68 @@ void test_retired_receiver()
 }
 
 template<typename Traits>
+void test_receiver_retired_during_conversion()
+{
+	struct Item
+	{
+		std::string text = "original";
+		std::string const& get() const { return text; }
+		void set(std::string const& value) { text = value; }
+	};
+	using Binding = v8pp::class_<Item, Traits>;
+	auto owner = std::make_shared<Item>();
+	typename Binding::object_pointer_type ptr;
+	if constexpr (std::same_as<Traits, v8pp::raw_ptr_traits>)
+	{
+		ptr = owner.get();
+	}
+	else
+	{
+		ptr = owner;
+	}
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	Binding binding(isolate);
+	binding.var("field", &Item::text)
+		.property("property", &Item::get, &Item::set)
+		.function("set", &Item::set)
+		.function("defaulted", &Item::set, v8pp::defaults("default"))
+		.function("overloaded", &Item::set, [](int) {})
+		.to_primitive([](Item const& item, std::string_view) { return item.text; });
+	context.value("item", Binding::reference_external(isolate, ptr));
+	context.function("replace",
+		[isolate, ptr]
+		{
+			Binding::unreference_external(isolate, ptr);
+			return Binding::reference_external(isolate, ptr);
+		});
+	check("conversion must not resume on a retired receiver, even after address reuse", run_script<bool>(context, R"(
+		[
+			(obj, input) => obj.field = input,
+			(obj, input) => obj.property = input,
+			(obj, input) => obj.set(input),
+			(obj, input) => obj.defaulted(input),
+			(obj, input) => obj.overloaded(input),
+			(obj, input) => obj[Symbol.toPrimitive](input)
+		].every((invoke, index) => {
+			const target = index < 2 ? item : Object.create(item);
+			const input = { toString() {
+				item = replace();
+				if (index >= 2) Object.setPrototypeOf(target, item);
+				return "changed";
+			} };
+			try { invoke(target, input); } catch (e) {
+				return e instanceof Error && item.field === "original";
+			}
+			return false;
+		})
+	)"));
+	check_eq("no retired setter reached the borrowed object", owner->text, "original");
+	Binding::unreference_external(isolate, ptr);
+}
+
+template<typename Traits>
 void test_reentrant_native_destruction()
 {
 	struct Item
@@ -956,13 +1012,15 @@ void test_reentrant_native_destruction()
 	auto context = make_test_context();
 	auto* isolate = context.isolate();
 	v8::HandleScope scope(isolate);
-	Binding binding(isolate, [&](v8::Isolate*, Pointer const& ptr)
+	Binding binding(isolate,
+		[&](v8::Isolate*, Pointer const& ptr)
 		{
 			++destructions;
 			destructor_saw_retired = run_script<bool>(context, R"(
 				(() => { try { item.get(); } catch (error) { return error instanceof Error; } return false; })()
 			)");
-			Traits::destroy(ptr); });
+			Traits::destroy(ptr);
+		});
 	binding.function("retire", &Item::retire).function("get", &Item::get);
 	auto item = Traits::template create<Item>();
 	item->on_retire = [&]
@@ -974,6 +1032,48 @@ void test_reentrant_native_destruction()
 	check_eq("retirement waits for the active method", run_script<int>(context, "item.retire()"), 0);
 	check_eq("retired object's native destructor runs once", destructions, 1);
 	check("native destructor can reenter JS after retirement", destructor_saw_retired);
+}
+
+template<typename Traits>
+void test_retired_constructor_arguments()
+{
+	struct Item
+	{
+		explicit Item(std::string const&) {}
+	};
+	using Binding = v8pp::class_<Item, Traits>;
+	int releases = 0;
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	context.function("retireConstructor", [isolate] { Binding::destroy(isolate); });
+	auto verify = [&](auto configure)
+	{
+		Binding binding(isolate,
+			[&releases](v8::Isolate*, typename Binding::object_pointer_type const& ptr)
+			{
+				++releases;
+				Traits::destroy(ptr);
+			});
+		configure(binding);
+		context.class_("Item", binding);
+		check("constructor retired by argument conversion throws", run_script<bool>(context, R"(
+			(() => {
+				try { new Item({ toString() { retireConstructor(); return "converted"; } }); }
+				catch (error) { return error instanceof Error && error.message.includes("retired"); }
+				return false;
+			})()
+		)"));
+		check_eq("retired constructor never creates an object", releases, 0);
+	};
+	auto create = [](std::string const& value)
+	{
+		return Traits::template create<Item>(value);
+	};
+	verify([](Binding& binding) { binding.template ctor<std::string>(); });
+	verify([](Binding& binding) { binding.template ctor<std::string>(v8pp::defaults("default")); });
+	verify([create](Binding& binding) { binding.ctor(create, v8pp::defaults("default")); });
+	verify([create](Binding& binding) { binding.ctor(create, [] { return Traits::template create<Item>("fallback"); }); });
 }
 
 template<typename Traits>
@@ -991,16 +1091,23 @@ void test_factory_retirement()
 	v8::HandleScope scope(isolate);
 	for (bool already_registered : { false, true })
 	{
-		Binding binding(isolate, [&](v8::Isolate*, Pointer const& ptr)
+		Binding binding(isolate,
+			[&](v8::Isolate*, Pointer const& ptr)
 			{
 				++destructions;
-				Traits::destroy(ptr); });
-		binding.ctor([&](v8::FunctionCallbackInfo<v8::Value> const&)
+				Traits::destroy(ptr);
+			});
+		binding.ctor(
+			[&](v8::FunctionCallbackInfo<v8::Value> const&)
 			{
 				auto item = Traits::template create<Item>();
-				if (already_registered) Binding::import_external(isolate, item);
+				if (already_registered)
+				{
+					Binding::import_external(isolate, item);
+				}
 				Binding::destroy(isolate);
-				return item; });
+				return item;
+			});
 		context.class_("RetiredFactory", binding);
 		check("factory for a retired class fails with a JS error", run_script<bool>(context, R"(
 			(() => { try { new RetiredFactory(); } catch (error) { return error instanceof Error; } return false; })()
@@ -1016,6 +1123,9 @@ void test_failed_host_wrapper_setup()
 	{
 		explicit Item(int& instances) : instances(instances) { ++instances; }
 		Item(Item const& other) : Item(other.instances) {}
+		Item& operator=(Item const&) = delete;
+		Item(Item&&) = delete;
+		Item& operator=(Item&&) = delete;
 		~Item() { --instances; }
 		int constant() const { throw std::runtime_error("constant unavailable"); }
 		int& instances;
@@ -1028,28 +1138,66 @@ void test_failed_host_wrapper_setup()
 	auto context = make_test_context();
 	auto* isolate = context.isolate();
 	v8::HandleScope scope(isolate);
-	Binding binding(isolate, [&](v8::Isolate*, Pointer const& ptr)
+	Binding binding(isolate,
+		[&](v8::Isolate*, Pointer const& ptr)
 		{
 			++releases;
-			Traits::destroy(ptr); });
+			Traits::destroy(ptr);
+		});
 	binding.const_property("constant", &Item::constant).auto_wrap_objects();
-	check_ex<std::runtime_error>("failed wrapping of a new host object", [&]
-		{ Binding::create_object(isolate, instances); });
+	check_ex<std::runtime_error>("failed wrapping of a new host object", [&] { Binding::create_object(isolate, instances); });
 	check_eq("host creation rollback releases the native object", instances, 0);
 	check_eq("host creation rollback calls its destructor once", releases, 1);
 
 	Item source(instances);
-	check_ex<std::runtime_error>("failed wrapping of an automatic clone", [&]
-		{ Binding::find_object(isolate, source); });
+	check_ex<std::runtime_error>("failed wrapping of an automatic clone", [&] { Binding::find_object(isolate, source); });
 	check_eq("automatic wrapping rollback releases the clone", instances, 1);
 	check_eq("automatic wrapping rollback calls its destructor once", releases, 2);
 
 	auto imported = Traits::template create<Item>(instances);
-	check_ex<std::runtime_error>("failed import does not transfer ownership", [&]
-		{ Binding::import_external(isolate, imported); });
+	check_ex<std::runtime_error>("failed import does not transfer ownership", [&] { Binding::import_external(isolate, imported); });
 	check_eq("failed import left the caller's native object alive", instances, 2);
 	check_eq("failed import did not run the binding destructor", releases, 2);
 	Traits::destroy(imported);
+}
+
+template<typename Traits>
+void test_host_creation_pending_exception()
+{
+	struct Item
+	{
+		Item(v8::Isolate* isolate, v8::Local<v8::Value> error) : isolate(isolate), error(error) {}
+		Item(Item const& source) : Item(source.isolate, source.error) { isolate->ThrowException(error); }
+		~Item() = default;
+		Item& operator=(Item const&) = delete;
+		Item(Item&&) = delete;
+		Item& operator=(Item&&) = delete;
+		v8::Isolate* isolate;
+		v8::Local<v8::Value> error;
+	};
+	using Binding = v8pp::class_<Item, Traits>;
+	int releases = 0;
+	int publications = 0;
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	Item source(isolate, v8::Object::New(isolate));
+	Binding binding(isolate,
+		[&releases](v8::Isolate*, typename Binding::object_pointer_type const& item)
+		{
+			++releases;
+			Traits::destroy(item);
+		});
+	binding.auto_wrap_objects().const_property("constant", [&publications](Item&) { return ++publications; });
+	for (bool clone : { false, true })
+	{
+		v8::TryCatch caught(isolate);
+		auto result = clone ? Binding::find_object(isolate, source) : Binding::create_object(isolate, source);
+		check("a failing host constructor returns no wrapper", result.IsEmpty());
+		check("a failing host constructor preserves the pending exception", caught.HasCaught() && caught.Exception() == source.error);
+	}
+	check_eq("host construction and cloning each release the failed result once", releases, 2);
+	check_eq("no property runs after a failed host constructor", publications, 0);
 }
 
 template<typename Traits>
@@ -1072,10 +1220,12 @@ void test_factory_pending_js_exception()
 	v8::HandleScope scope(isolate);
 	auto original = v8::Object::New(isolate);
 	context.value("factoryError", original);
-	Binding binding(isolate, [&](v8::Isolate*, Pointer const& ptr)
+	Binding binding(isolate,
+		[&](v8::Isolate*, Pointer const& ptr)
 		{
 			++releases;
-			Traits::destroy(ptr); });
+			Traits::destroy(ptr);
+		});
 	binding.const_property("setup", &Item::constant);
 	auto throw_after_create = [&]
 	{
@@ -1083,8 +1233,7 @@ void test_factory_pending_js_exception()
 		isolate->ThrowException(original);
 		return ptr;
 	};
-	binding.ctor([&](v8::FunctionCallbackInfo<v8::Value> const&)
-		{ return throw_after_create(); });
+	binding.ctor([&](v8::FunctionCallbackInfo<v8::Value> const&) { return throw_after_create(); });
 	context.class_("PendingFactory", binding);
 
 	auto const verify_error_identity = [&]
@@ -1096,14 +1245,26 @@ void test_factory_pending_js_exception()
 	verify_error_identity();
 	check_eq("ordinary factory releases an unpublished native result", releases, 1);
 
-	binding.ctor(throw_after_create, [&](v8::Local<v8::Value>)
+	binding.ctor(throw_after_create,
+		[&](v8::Local<v8::Value>)
 		{
 			++fallbacks;
-			return Traits::template create<Item>(publications); });
+			return Traits::template create<Item>(publications);
+		});
 	verify_error_identity();
 	check_eq("overloaded factory releases an unpublished native result", releases, 2);
 	check_eq("factory with a pending exception never starts wrapper publication", publications, 0);
 	check_eq("factory with a pending exception does not try a fallback", fallbacks, 0);
+
+	binding.ctor([&publications](v8::FunctionCallbackInfo<v8::Value> const&) { return Traits::template create<Item>(publications); });
+	binding.const_property("failure",
+		[isolate, original](Item&)
+		{
+			isolate->ThrowException(original);
+			return 42;
+		});
+	verify_error_identity();
+	check_eq("a throwing constant getter rolls back publication once", releases, 3);
 }
 
 void test_explicit_retirement_error()
@@ -1117,22 +1278,23 @@ void test_explicit_retirement_error()
 	auto context = make_test_context();
 	auto* isolate = context.isolate();
 	v8::HandleScope scope(isolate);
-	Binding binding(isolate, [&](v8::Isolate*, Item* const& ptr)
+	Binding binding(isolate,
+		[&](v8::Isolate*, Item* const& ptr)
 		{
 			++releases;
 			delete ptr;
-			throw std::runtime_error("native release failed"); });
+			throw std::runtime_error("native release failed");
+		});
 	binding.function("get", &Item::get);
 	auto* first = new Item;
 	context.value("retiredItem", Binding::import_external(isolate, first));
-	check_ex<std::runtime_error>("explicit object retirement reports its destructor failure", [&]
-		{ Binding::destroy_object(isolate, first); });
+	check_ex<std::runtime_error>(
+		"explicit object retirement reports its destructor failure", [&] { Binding::destroy_object(isolate, first); });
 	check("explicit retirement stays effective after reporting failure", run_script<bool>(context, R"(
 		(() => { try { retiredItem.get(); } catch (error) { return error instanceof Error; } return false; })()
 	)"));
 	Binding::create_object(isolate);
-	check_ex<std::runtime_error>("explicit bulk retirement reports its destructor failure", [&]
-		{ Binding::destroy_objects(isolate); });
+	check_ex<std::runtime_error>("explicit bulk retirement reports its destructor failure", [&] { Binding::destroy_objects(isolate); });
 	Binding::destroy_objects(isolate);
 	check_eq("explicitly retired native objects are released once", releases, 2);
 }
@@ -1153,7 +1315,8 @@ void test_final_disposal()
 	auto* isolate = context.isolate();
 	v8::HandleScope scope(isolate);
 
-	v8pp::class_<Item> binding(isolate, [&](v8::Isolate*, Item* const& ptr)
+	v8pp::class_<Item> binding(isolate,
+		[&](v8::Isolate*, Item* const& ptr)
 		{
 			++destructions;
 			delete ptr;
@@ -1172,11 +1335,11 @@ void test_final_disposal()
 			catch (std::runtime_error const&)
 			{
 				rejected_function = true;
-			} });
+			}
+		});
 	binding.function("get", &Item::get);
 	context.value("finalItem", v8pp::class_<Item>::create_object(isolate));
-	context.function("attemptDispose", [isolate]
-		{ v8pp::dispose_bindings(isolate); });
+	context.function("attemptDispose", [isolate] { v8pp::dispose_bindings(isolate); });
 	check("active dispatch rejects final disposal", run_script<bool>(context, R"(
 		(() => { try { attemptDispose(); } catch (error) { return error instanceof Error; } return false; })()
 	)"));
@@ -1191,21 +1354,49 @@ void test_final_disposal()
 	check_eq("repeated final disposal leaves the destructor count unchanged", destructions, 1);
 }
 
+void test_class_constant_retirement()
+{
+	struct Item
+	{
+	};
+	using Binding = v8pp::class_<Item>;
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	Binding prototype(isolate);
+	check_ex<std::runtime_error>(
+		"a constant cannot be installed on a retired prototype", [&] { prototype.const_("answer", class_constant{ &Binding::destroy }); });
+	Binding constructor(isolate);
+	context.class_("Item", constructor);
+	check_ex<std::runtime_error>("a static property cannot be installed on a retired constructor",
+		[&] { constructor.static_("answer", class_constant{ &Binding::destroy }); });
+	check("failed static conversion leaves the constructor unchanged", run_script<bool>(context, "!('answer' in Item)"));
+}
+
 void test_class()
 {
 	test_dispatch_regressions<v8pp::raw_ptr_traits>();
 	test_dispatch_regressions<v8pp::shared_ptr_traits>();
 	test_static_isolate_property();
+	test_class_constant_retirement();
 	test_class_<v8pp::raw_ptr_traits>();
+	check_eq("raw instance count after host teardown", Y::instance_count, 0);
 	test_class_<v8pp::shared_ptr_traits>();
+	check_eq("shared instance count after host teardown", Y::instance_count, 0);
 	test_retired_receiver<v8pp::raw_ptr_traits>();
 	test_retired_receiver<v8pp::shared_ptr_traits>();
+	test_receiver_retired_during_conversion<v8pp::raw_ptr_traits>();
+	test_receiver_retired_during_conversion<v8pp::shared_ptr_traits>();
 	test_reentrant_native_destruction<v8pp::raw_ptr_traits>();
 	test_reentrant_native_destruction<v8pp::shared_ptr_traits>();
+	test_retired_constructor_arguments<v8pp::raw_ptr_traits>();
+	test_retired_constructor_arguments<v8pp::shared_ptr_traits>();
 	test_factory_retirement<v8pp::raw_ptr_traits>();
 	test_factory_retirement<v8pp::shared_ptr_traits>();
 	test_failed_host_wrapper_setup<v8pp::raw_ptr_traits>();
 	test_failed_host_wrapper_setup<v8pp::shared_ptr_traits>();
+	test_host_creation_pending_exception<v8pp::raw_ptr_traits>();
+	test_host_creation_pending_exception<v8pp::shared_ptr_traits>();
 	test_factory_pending_js_exception<v8pp::raw_ptr_traits>();
 	test_factory_pending_js_exception<v8pp::shared_ptr_traits>();
 	test_explicit_retirement_error();

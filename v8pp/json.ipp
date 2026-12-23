@@ -1,13 +1,15 @@
 #include "v8pp/json.hpp"
 #include "v8pp/convert.hpp"
 
+#include <cstdint>
+
 namespace v8pp {
 
 V8PP_IMPL std::string json_str(v8::Isolate* isolate, v8::Local<v8::Value> value)
 {
 	if (value.IsEmpty())
 	{
-		return std::string();
+		return {};
 	}
 
 	v8::HandleScope scope(isolate);
@@ -16,7 +18,7 @@ V8PP_IMPL std::string json_str(v8::Isolate* isolate, v8::Local<v8::Value> value)
 	v8::Local<v8::String> result;
 	if (!v8::JSON::Stringify(context, value).ToLocal(&result))
 	{
-		return std::string();
+		return {};
 	}
 	return v8pp::from_v8<std::string>(isolate, result);
 }
@@ -25,7 +27,7 @@ V8PP_IMPL v8::Local<v8::Value> json_parse(v8::Isolate* isolate, std::string_view
 {
 	if (str.empty())
 	{
-		return v8::Local<v8::Value>();
+		return {};
 	}
 
 	v8::EscapableHandleScope scope(isolate);
@@ -34,9 +36,7 @@ V8PP_IMPL v8::Local<v8::Value> json_parse(v8::Isolate* isolate, std::string_view
 
 	v8::TryCatch try_catch(isolate);
 	v8::Local<v8::Value> result;
-	bool const is_empty_result = v8::JSON::Parse(context, v8pp::to_v8(isolate, str)).ToLocal(&result);
-	(void)is_empty_result;
-	if (try_catch.HasCaught())
+	if (!v8::JSON::Parse(context, v8pp::to_v8(isolate, str)).ToLocal(&result))
 	{
 		result = try_catch.Exception();
 	}
@@ -57,18 +57,35 @@ V8PP_IMPL v8::Local<v8::Object> json_object(v8::Isolate* isolate, v8::Local<v8::
 	for (uint32_t i = 0, count = prop_names->Length(); i < count; ++i)
 	{
 		v8::Local<v8::Value> name, value;
-		if (prop_names->Get(context, i).ToLocal(&name) && object->Get(context, name).ToLocal(&value))
+		if (!prop_names->Get(context, i).ToLocal(&name) || !object->Get(context, name).ToLocal(&value))
 		{
-			if (value->IsFunction())
+			break;
+		}
+		if (value->IsFunction())
+		{
+			if (!with_functions)
 			{
-				if (!with_functions) continue;
-				value = value.As<v8::Function>()->ToString(context).FromMaybe(v8::String::Empty(isolate));
+				continue;
 			}
-			else if (value->IsObject() || value->IsArray())
+			v8::Local<v8::String> text;
+			if (!value->ToString(context).ToLocal(&text))
 			{
-				value = v8::JSON::Stringify(context, value).FromMaybe(v8::String::Empty(isolate));
+				break;
 			}
-			result->Set(context, name, value).FromMaybe(false);
+			value = text;
+		}
+		else if (value->IsObject())
+		{
+			v8::Local<v8::String> text;
+			if (!v8::JSON::Stringify(context, value).ToLocal(&text))
+			{
+				break;
+			}
+			value = text;
+		}
+		if (!result->Set(context, name, value).FromMaybe(false))
+		{
+			break;
 		}
 	}
 	return scope.Escape(result);

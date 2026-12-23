@@ -1,10 +1,10 @@
 #pragma once
 
 /// v8pp library version
-#define V8PP_VERSION "@PROJECT_VERSION@"
-#define V8PP_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
-#define V8PP_VERSION_MINOR @PROJECT_VERSION_MINOR@
-#define V8PP_VERSION_PATCH @PROJECT_VERSION_PATCH@
+#define V8PP_VERSION "@V8PP_VERSION@"
+#define V8PP_VERSION_MAJOR @V8PP_VERSION_MAJOR@
+#define V8PP_VERSION_MINOR @V8PP_VERSION_MINOR@
+#define V8PP_VERSION_PATCH @V8PP_VERSION_PATCH@
 
 /// v8::Isolate data slot number, used in v8pp for shared data
 #if !defined(V8PP_ISOLATE_DATA_SLOT)
@@ -32,8 +32,22 @@
 #define V8PP_IMPORT
 #endif
 
-#define V8PP_PLUGIN_INIT(isolate) extern "C" V8PP_EXPORT \
-v8::Local<v8::Value> V8PP_PLUGIN_INIT_PROC_NAME(isolate)
+// The plugin loader needs an unmangled symbol. Its caller and return type
+// are both C++, so this is deliberately not a C-callable function.
+#define V8PP_PLUGIN_SIGNATURE(isolate) extern "C" V8PP_EXPORT \
+	v8::Local<v8::Value> V8PP_PLUGIN_INIT_PROC_NAME(isolate)
+
+#if defined(__clang__)
+#define V8PP_PLUGIN_INIT(isolate) \
+	_Pragma("clang diagnostic push") \
+	_Pragma("clang diagnostic ignored \"-Wreturn-type-c-linkage\"") \
+	V8PP_PLUGIN_SIGNATURE(isolate) \
+	_Pragma("clang diagnostic pop")
+#elif defined(_MSC_VER)
+#define V8PP_PLUGIN_INIT(isolate) __pragma(warning(suppress : 4190)) V8PP_PLUGIN_SIGNATURE(isolate)
+#else
+#define V8PP_PLUGIN_INIT(isolate) V8PP_PLUGIN_SIGNATURE(isolate)
+#endif
 
 #ifndef V8PP_HEADER_ONLY
 #cmakedefine01 V8PP_HEADER_ONLY

@@ -1,8 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <type_traits>
 
-#include <v8.h>
 #include "v8pp/v8_compat.hpp"
 
 // V8 10+ supports Fast API callbacks, but some distributions (e.g. Ubuntu libv8-dev)
@@ -19,25 +19,14 @@ namespace detail {
 /// Check if T is a supported Fast API return type
 /// V8 10.x supports: void, bool, int32_t, uint32_t, float, double
 template<typename T>
-constexpr bool is_fast_return_type_v =
-	std::is_void_v<T> ||
-	std::is_same_v<T, bool> ||
-	std::is_same_v<T, int32_t> ||
-	std::is_same_v<T, uint32_t> ||
-	std::is_same_v<T, float> ||
-	std::is_same_v<T, double>;
+constexpr bool is_fast_return_type_v = std::is_void_v<T> || std::is_same_v<T, bool> || std::is_same_v<T, int32_t> ||
+	std::is_same_v<T, uint32_t> || std::is_same_v<T, float> || std::is_same_v<T, double>;
 
 /// Check if T is a supported Fast API argument type
 /// V8 10.x supports: bool, int32_t, uint32_t, int64_t, uint64_t, float, double
 template<typename T>
-constexpr bool is_fast_arg_type_v =
-	std::is_same_v<T, bool> ||
-	std::is_same_v<T, int32_t> ||
-	std::is_same_v<T, uint32_t> ||
-	std::is_same_v<T, int64_t> ||
-	std::is_same_v<T, uint64_t> ||
-	std::is_same_v<T, float> ||
-	std::is_same_v<T, double>;
+constexpr bool is_fast_arg_type_v = std::is_same_v<T, bool> || std::is_same_v<T, int32_t> || std::is_same_v<T, uint32_t> ||
+	std::is_same_v<T, int64_t> || std::is_same_v<T, uint64_t> || std::is_same_v<T, float> || std::is_same_v<T, double>;
 
 /// Check if a function signature is Fast API compatible
 template<typename F>
@@ -46,20 +35,32 @@ struct is_fast_api_compatible : std::false_type
 };
 
 template<typename R, typename... Args>
-struct is_fast_api_compatible<R (*)(Args...)>
-	: std::bool_constant<is_fast_return_type_v<R> && (is_fast_arg_type_v<Args> && ...)>
+struct is_fast_api_compatible<R (*)(Args...)> : std::bool_constant<is_fast_return_type_v<R> && (is_fast_arg_type_v<Args> && ...)>
+{
+};
+
+template<typename R, typename... Args>
+struct is_fast_api_compatible<R (*)(Args...) noexcept> : is_fast_api_compatible<R (*)(Args...)>
 {
 };
 
 template<typename R, typename C, typename... Args>
-struct is_fast_api_compatible<R (C::*)(Args...)>
-	: std::bool_constant<is_fast_return_type_v<R> && (is_fast_arg_type_v<Args> && ...)>
+struct is_fast_api_compatible<R (C::*)(Args...)> : is_fast_api_compatible<R (*)(Args...)>
 {
 };
 
 template<typename R, typename C, typename... Args>
-struct is_fast_api_compatible<R (C::*)(Args...) const>
-	: std::bool_constant<is_fast_return_type_v<R> && (is_fast_arg_type_v<Args> && ...)>
+struct is_fast_api_compatible<R (C::*)(Args...) const> : is_fast_api_compatible<R (*)(Args...)>
+{
+};
+
+template<typename R, typename C, typename... Args>
+struct is_fast_api_compatible<R (C::*)(Args...) noexcept> : is_fast_api_compatible<R (*)(Args...)>
+{
+};
+
+template<typename R, typename C, typename... Args>
+struct is_fast_api_compatible<R (C::*)(Args...) const noexcept> : is_fast_api_compatible<R (*)(Args...)>
 {
 };
 

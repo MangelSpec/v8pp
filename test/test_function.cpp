@@ -8,8 +8,12 @@
 #ifdef V8PP_TEST_CONSOLE_PLUGIN
 #include <filesystem>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #else
 #include <dlfcn.h>
@@ -34,15 +38,224 @@ struct X
 	int operator()(int x) const { return -x; }
 };
 
-
 namespace {
 
 struct native_value
 {
 	int value = 7;
-	int read() const { return value; }
-	void write(int next) { value = next; }
+	int read() const noexcept { return value; }
+	void write(int next) noexcept { value = next; }
 };
+
+void test_named_callables()
+{
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	auto const base = std::make_shared<int>(40);
+	auto add = [base](int value) noexcept
+	{
+		return base ? *base + value : -1;
+	};
+	auto const twice = [](int value) noexcept
+	{
+		return value * 2;
+	};
+	context.function("add", add).function("twice", twice, v8pp::defaults(21));
+	check_eq("registering a function preserves the caller's capture", add(2), 42);
+
+	v8pp::module functions(isolate);
+	functions.function("add", add, v8pp::defaults(2)).function("twice", twice);
+	context.module("functions", functions);
+	check_eq("registering a defaulted function preserves the caller's capture", add(3), 43);
+	check("named functions work across registrations", run_script<bool>(context, R"(
+		add(2) === 42 && twice() === 42 && functions.add() === 42 && functions.twice(3) === 6
+	)"));
+
+	std::weak_ptr<int> getter_capture;
+	{
+		auto const offset = std::make_shared<int>(2);
+		getter_capture = offset;
+		auto get = [offset](native_value const& item) noexcept
+		{
+			return offset ? item.value + *offset : -1;
+		};
+		auto const set = [](native_value& item, int value) noexcept
+		{
+			item.write(value);
+		};
+		auto const read = &native_value::read;
+		v8pp::class_<native_value> binding(isolate);
+		binding.ctor<>().property("adjusted", get, set).const_property("initial", get).function("read", read).function("add", add);
+		context.class_("Named", binding);
+		check_eq("registering a property preserves the caller's capture", get(native_value{}), 9);
+	}
+	check("the registered getter retains the capture", !getter_capture.expired());
+	check("named accessors and methods dispatch on the bound instance", run_script<bool>(context, R"(
+		const item = new Named();
+		item.adjusted = 40;
+		item.read() === 40 && item.adjusted === 42 && item.initial === 9 && item.add(2) === 42
+	)"));
+	v8pp::class_<native_value>::destroy(isolate);
+	check("retiring the class releases the getter while the JS instance is live", getter_capture.expired());
+}
+
+void test_returned_argument_lifetimes()
+{
+	struct text_methods
+	{
+		std::string_view tail(std::string_view text) const noexcept { return text.substr(1); }
+		std::string_view const& echo(std::string_view const& text) const noexcept
+		{
+			// Exercise a reference to the view itself, including the implicit conversion.
+			return text; // NOLINT(bugprone-return-const-ref-from-parameter)
+		}
+	};
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	auto tail = [](std::string_view text) noexcept
+	{
+		return text.substr(1);
+	};
+	auto integer = [](int value) noexcept
+	{
+		return value;
+	};
+	auto const default_text = std::string(4096, 'z');
+	context.function("tail", tail);
+	context.function("tailDefault", tail, v8pp::defaults(default_text));
+	context.function("tailOverload", integer, tail);
+	context.function("tailDefaultOverload", integer, v8pp::with_defaults(tail, v8pp::defaults(default_text)));
+	context.function("echoPointer", [](char const* text) { return text; });
+	context.function("echoPointerReference",
+		[](char const* const& text) -> char const* const&
+		{
+			// The argument's pointer object must also survive until the result is consumed.
+			return text; // NOLINT(bugprone-return-const-ref-from-parameter)
+		});
+	context.function("echoReference",
+		[](std::string const& text) -> std::string const&
+		{
+			// The binding must keep its converted argument alive through return conversion.
+			return text; // NOLINT(bugprone-return-const-ref-from-parameter)
+		});
+	context.function("tailWithIsolate", [](v8::Isolate*, std::string_view text) { return text.substr(1); });
+
+	v8pp::class_<text_methods> binding(isolate);
+	binding.ctor<>()
+		.function("echo", &text_methods::echo)
+		.function("tail", &text_methods::tail)
+		.function("tailDefault", &text_methods::tail, v8pp::defaults(default_text))
+		.function("tailOverload", integer, &text_methods::tail)
+		.function("tailDefaultOverload", integer, v8pp::with_defaults(&text_methods::tail, v8pp::defaults(default_text)));
+	context.class_("Text", binding);
+
+	// Exercise both inline and allocated string storage through the actual JS boundary.
+	check("returned views, pointers and references retain their converted arguments", run_script<bool>(context, R"(
+		(() => {
+			const receiver = new Text();
+			return ['abc', 'z'.repeat(4096)].every(text => {
+				const expected = text.slice(1);
+				return tail(text) === expected && tailDefault(text) === expected &&
+					tailOverload(text) === expected && tailDefaultOverload(text) === expected &&
+					echoPointer(text) === text && echoReference(text) === text &&
+					echoPointerReference(text) === text && receiver.echo(text) === text &&
+					tailWithIsolate(text) === expected &&
+					receiver.tail(text) === expected && receiver.tailDefault(text) === expected &&
+					receiver.tailOverload(text) === expected && receiver.tailDefaultOverload(text) === expected;
+			});
+		})()
+	)"));
+	check("returned views retain omitted and explicitly undefined defaults", run_script<bool>(context, R"(
+		(() => {
+			const receiver = new Text();
+			const expected = 'z'.repeat(4095);
+			return [
+				() => tailDefault(), () => tailDefault(undefined),
+				() => tailDefaultOverload(), () => tailDefaultOverload(undefined),
+				() => receiver.tailDefault(), () => receiver.tailDefault(undefined),
+				() => receiver.tailDefaultOverload(), () => receiver.tailDefaultOverload(undefined)
+			].every(invoke => invoke() === expected);
+		})()
+	)"));
+}
+
+void test_retirement_during_conversion()
+{
+	int calls = 0;
+	std::string text = "original";
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	auto set = [&calls](std::string const&)
+	{
+		++calls;
+	};
+	for (auto const* expression : { "ordinary(input)", "defaulted(input)", "overloaded(input)", "variables.text = input" })
+	{
+		context.function("retire", [isolate] { v8pp::cleanup(isolate); });
+		context.function("ordinary", set);
+		context.function("defaulted", set, v8pp::defaults("default"));
+		context.function("overloaded", set, [](int) {});
+		v8pp::module variables(isolate);
+		variables.var("text", text);
+		context.module("variables", variables);
+		auto const script = std::string(R"(
+			(() => {
+				const input = { toString() { retire(); return "changed"; } };
+				try { )") +
+			expression + R"(; } catch (e) { return e.message.includes("retired"); }
+				return false;
+			})()
+		)";
+		check(expression, run_script<bool>(context, script));
+		check_eq("conversion cannot enter a retired callback", calls, 0);
+		check_eq("conversion cannot write to a retired module variable", text, "original");
+	}
+}
+
+void test_nonstandard_exceptions()
+{
+	struct native_error
+	{
+	};
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	context.function("fail", [] { throw native_error{}; });
+	context.function("failWithOriginal",
+		[](v8::Isolate* current, v8::Local<v8::Value> original)
+		{
+			current->ThrowException(original);
+			throw native_error{};
+		});
+	v8pp::class_<native_value> binding(isolate);
+	binding.ctor<>()
+		.var("value", &native_value::value)
+		.property("broken",
+			[](native_value const& item)
+			{
+				if (item.value == 7)
+				{
+					throw native_error{};
+				}
+				return item.value;
+			});
+	context.class_("Value", binding);
+	check("non-standard native exceptions become catchable JavaScript errors", run_script<bool>(context, R"(
+		[() => fail(), () => new Value().broken].every(invoke => {
+			try { invoke(); } catch (e) { return e instanceof Error; }
+			return false;
+		})
+	)"));
+	check("a native exception preserves the original JavaScript error", run_script<bool>(context, R"(
+		const original = {};
+		try { failWithOriginal(original); false; } catch (e) { e === original; }
+	)"));
+	check_eq("a getter can recover after a native exception",
+		run_script<int>(context, "const item = new Value(); try { item.broken; } catch {} item.value = 42; item.broken"), 42);
+}
 
 void test_retained_bindings()
 {
@@ -56,8 +269,7 @@ void test_retained_bindings()
 	main.function("withCapture", [capture](int add) { return *capture + add; }, v8pp::defaults(1));
 	main.function("withPointer", &f);
 	v8pp::class_<native_value> binding(isolate);
-	binding.ctor<>().function("read", &native_value::read)
-		.property("value", &native_value::read, &native_value::write);
+	binding.ctor<>().function("read", &native_value::read).property("value", &native_value::read, &native_value::write);
 	main.class_("Original", binding);
 #if V8_MAJOR_VERSION > 12 || (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION >= 9)
 	main.value("accessorDescriptors", v8::True(isolate));
@@ -94,13 +306,11 @@ void test_retained_bindings()
 	{
 		v8::Context::Scope entered(auxiliary.impl());
 		auxiliary.value("rebound", rebound_object);
-		check("old class getter rejects a genuine receiver after class-only rebind",
-			run_script<bool>(auxiliary, R"(
+		check("old class getter rejects a genuine receiver after class-only rebind", run_script<bool>(auxiliary, R"(
 				try { saved.getter.call(rebound); false; }
 				catch (e) { e.message.includes("retired") && rebound.value === 7; }
 			)"));
-		check_eq("unrelated callback survives class-only rebind",
-			run_script<int>(auxiliary, "saved.withCapture()"), 29);
+		check_eq("unrelated callback survives class-only rebind", run_script<int>(auxiliary, "saved.withCapture()"), 29);
 	}
 #endif
 
@@ -143,22 +353,23 @@ void test_reentrant_callback()
 	v8::HandleScope scope(isolate);
 	auto scalar = std::make_shared<int>(19);
 	std::weak_ptr<int> weak = scalar;
-	context.function("finishScalar", [scalar, isolate]
+	context.function("finishScalar",
+		[scalar, isolate]
 		{
 			v8pp::cleanup(isolate);
 			return *scalar;
 		});
 	scalar.reset();
 
-	check_eq("in-flight callable keeps its capture across reset",
-		run_script<int>(context, "finishScalar()"), 19);
+	check_eq("in-flight callable keeps its capture across reset", run_script<int>(context, "finishScalar()"), 19);
 	check("in-flight capture releases after return", weak.expired());
 
 	auto object = std::make_shared<native_value>();
 	v8pp::shared_class<native_value> binding(isolate);
 	binding.property("value", &native_value::read);
 	context.value("old", v8pp::shared_class<native_value>::reference_external(isolate, object));
-	context.function("finishWrapped", [object, &context, isolate]
+	context.function("finishWrapped",
+		[object, &context, isolate]
 		{
 			v8pp::cleanup(isolate);
 			v8pp::shared_class<native_value> replacement(isolate);
@@ -176,7 +387,6 @@ void test_reentrant_callback()
 		})()
 	)"));
 }
-
 
 void test_retained_iterator()
 {
@@ -200,11 +410,11 @@ void test_retained_iterator()
 		var delegate = Object.create(first);
 		var next = delegate[Symbol.iterator]().next;
 		next().value
-	)"), 4);
+	)"),
+		4);
 	v8pp::class_<sequence>::unreference_external(isolate, &first);
 	context.value("freshFirst", v8pp::class_<sequence>::reference_external(isolate, &first));
-	check("retired iterator stays retired across delegate retargeting and native address reuse",
-		run_script<bool>(context, R"(
+	check("retired iterator stays retired across delegate retargeting and native address reuse", run_script<bool>(context, R"(
 			Object.setPrototypeOf(delegate, second);
 			try { next(); false; } catch (e) { e.message.includes("retired"); }
 		)"));
@@ -214,8 +424,7 @@ void test_retained_iterator()
 
 void test_borrowed_lifetime_handoff()
 {
-	auto allocator = std::unique_ptr<v8::ArrayBuffer::Allocator>(
-		v8::ArrayBuffer::Allocator::NewDefaultAllocator());
+	auto allocator = std::unique_ptr<v8::ArrayBuffer::Allocator>(v8::ArrayBuffer::Allocator::NewDefaultAllocator());
 	auto* isolate = v8pp::context::create_isolate(allocator.get());
 	auto image = std::make_shared<int>(1);
 	std::weak_ptr<int> weak_image = image;
@@ -230,7 +439,7 @@ void test_borrowed_lifetime_handoff()
 		}
 		check("last borrowed context keeps the plugin resource rooted", !weak_image.expired());
 		resources = v8pp::dispose_bindings(isolate);
-		check_eq("borrowed host receives the retained plugin resource", resources.size(), size_t{1});
+		check_eq("borrowed host receives the retained plugin resource", resources.size(), size_t{ 1 });
 		check("final binding cleanup leaves the resource live", !weak_image.expired());
 	}
 	isolate->Dispose();
@@ -244,6 +453,9 @@ void test_throwing_overloaded_factory()
 	struct constructed
 	{
 		int& destructions;
+		explicit constructed(int& count) : destructions(count) {}
+		constructed(constructed const&) = delete;
+		constructed& operator=(constructed const&) = delete;
 		~constructed() { ++destructions; }
 	};
 	int destructions = 0;
@@ -252,11 +464,13 @@ void test_throwing_overloaded_factory()
 	auto* isolate = context.isolate();
 	v8::HandleScope scope(isolate);
 	v8pp::class_<constructed> binding(isolate);
-	binding.ctor([&](v8::Isolate* current, v8::Local<v8::Value> error)
+	binding.ctor(
+		[&](v8::Isolate* current, v8::Local<v8::Value> error)
 		{
 			current->ThrowException(error);
 			return new constructed{ destructions };
-		}, [&]()
+		},
+		[&]()
 		{
 			++fallback_calls;
 			return new constructed{ destructions };
@@ -279,7 +493,10 @@ bool console_image_loaded(std::filesystem::path const& plugin)
 	return GetModuleHandleW(plugin.c_str()) != nullptr;
 #else
 	auto* handle = dlopen(plugin.c_str(), RTLD_NOW | RTLD_NOLOAD);
-	if (handle) dlclose(handle);
+	if (handle)
+	{
+		dlclose(handle);
+	}
 	return handle != nullptr;
 #endif
 }
@@ -304,6 +521,12 @@ void test_retained_plugin_callback()
 				v8::Context::Scope entered(loader.impl());
 				saved = loader.run_script("require('console').log");
 				check("console plugin exports a callable", !saved.IsEmpty() && saved->IsFunction());
+			}
+			v8pp::context moved(std::move(loader));
+			{
+				v8::Context::Scope entered(moved.impl());
+				auto const cached = moved.run_script("require('console').log");
+				check("moving the loader preserves cached plugin exports", !cached.IsEmpty() && cached->StrictEquals(saved));
 			}
 			{
 				v8::Context::Scope entered(auxiliary.impl());
@@ -361,10 +584,10 @@ void test_function()
 		moveonly& operator=(moveonly const&) = delete;
 		moveonly(moveonly&&) = default;
 		moveonly& operator=(moveonly&&) = default;
+		~moveonly() = default;
 	};
 	moveonly z;
-	context.function("lambda", [x, y, z = std::move(z)](int a)
-		{ return a + x + y + z.v; });
+	context.function("lambda", [x, y, z = std::move(z)](int a) { return a + x + y + z.v; });
 	check_eq("lambda", run_script<int>(context, "lambda(3)"), 9);
 
 	auto lambda2 = []()
@@ -386,8 +609,7 @@ void test_function()
 		(() => { const original = {}; try { g({ toString() { throw original; } }); }
 		catch (e) { return e === original; } return false; })()
 	)"));
-	context.function("default_exception", [](std::string value)
-		{ return value; }, v8pp::defaults("default"));
+	context.function("default_exception", [](std::string value) { return value; }, v8pp::defaults("default"));
 	check("function with defaults preserves original exception", run_script<bool>(context, R"(
 		(() => { const original = {}; try { default_exception({ toString() { throw original; } }); }
 		catch (e) { return e === original; } return false; })()
@@ -396,19 +618,44 @@ void test_function()
 	int module_value = 7;
 	std::string module_string;
 	v8pp::module variables(isolate);
-	variables.var("value", module_value).var("text", module_string).property("throwing", []() -> int
-		{ throw std::runtime_error("getter failed"); }, [](int)
-		{ throw std::runtime_error("setter failed"); });
+	variables.var("value", module_value)
+		.var("text", module_string)
+		.property(
+			"throwing",
+			[&module_value]
+			{
+				if (module_value == 7)
+				{
+					throw std::runtime_error("getter failed");
+				}
+				return module_value;
+			},
+			[&module_value](int value)
+			{
+				if (value == 1)
+				{
+					throw std::runtime_error("setter failed");
+				}
+				module_value = value;
+			});
 	context.module("variables", variables);
-	check("module variable conversion failures are JavaScript exceptions", run_script<bool>(context, "try { variables.value = 'invalid'; false; } catch (e) { e instanceof Error; }"));
+	check("module variable conversion failures are JavaScript exceptions",
+		run_script<bool>(context, "try { variables.value = 'invalid'; false; } catch (e) { e instanceof Error; }"));
 	check_eq("failed variable conversion preserves value", module_value, 7);
-	check_eq("property getter failure propagates in sloppy mode", run_script<std::string>(context, "try { variables.throwing; 'missing'; } catch (e) { e.message; }"), "getter failed");
-	check_eq("property setter failure propagates in sloppy mode", run_script<std::string>(context, "try { variables.throwing = 1; 'missing'; } catch (e) { e.message; }"), "setter failed");
+	check_eq("property getter failure propagates in sloppy mode",
+		run_script<std::string>(context, "try { variables.throwing; 'missing'; } catch (e) { e.message; }"), "getter failed");
+	check_eq("property setter failure propagates in sloppy mode",
+		run_script<std::string>(context, "try { variables.throwing = 1; 'missing'; } catch (e) { e.message; }"), "setter failed");
+	check_eq("module property recovers after exceptions", run_script<int>(context, "variables.throwing = 42; variables.throwing"), 42);
 	check("module variable preserves original conversion exception", run_script<bool>(context, R"(
 		(() => { const original = {}; try { variables.text = { toString() { throw original; } }; }
 		catch (e) { return e === original; } return false; })()
 	)"));
 
+	test_named_callables();
+	test_returned_argument_lifetimes();
+	test_retirement_during_conversion();
+	test_nonstandard_exceptions();
 	test_retained_bindings();
 	test_reentrant_callback();
 	test_retained_iterator();

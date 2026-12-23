@@ -1,39 +1,52 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
-    <ClCompile Include="context.cpp" />
-    <ClCompile Include="json.cpp" />
     <ClCompile Include="class.cpp" />
-    <ClCompile Include="throw_ex.cpp" />
+    <ClCompile Include="context.cpp" />
+    <ClCompile Include="context_store.cpp" />
     <ClCompile Include="convert.cpp" />
     <ClCompile Include="function.cpp" />
+    <ClCompile Include="json.cpp" />
+    <ClCompile Include="string_utils.cpp" />
+    <ClCompile Include="throw_ex.cpp" />
     <ClCompile Include="version.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="context.hpp" />
-    <ClInclude Include="config.hpp" />
-    <ClInclude Include="module.hpp" />
-    <ClInclude Include="throw_ex.hpp" />
-    <ClInclude Include="type_info.hpp" />
-    <ClInclude Include="class.hpp" />
     <ClInclude Include="call_from_v8.hpp" />
     <ClInclude Include="call_v8.hpp" />
+    <ClInclude Include="class.hpp" />
+    <ClInclude Include="config.hpp.in" />
+    <ClInclude Include="context.hpp" />
+    <ClInclude Include="context_store.hpp" />
+    <ClInclude Include="convert.hpp" />
+    <ClInclude Include="dispatch_diagnostics.hpp" />
+    <ClInclude Include="fast_api.hpp" />
+    <ClInclude Include="function.hpp" />
+    <ClInclude Include="json.hpp" />
+    <ClInclude Include="managed_wrappers.hpp" />
+    <ClInclude Include="module.hpp" />
+    <ClInclude Include="native_dispatch.hpp" />
+    <ClInclude Include="object.hpp" />
+    <ClInclude Include="overload.hpp" />
+    <ClInclude Include="promise.hpp" />
+    <ClInclude Include="property.hpp" />
+    <ClInclude Include="ptr_traits.hpp" />
+    <ClInclude Include="string_utils.hpp" />
+    <ClInclude Include="throw_ex.hpp" />
+    <ClInclude Include="type_info.hpp" />
     <ClInclude Include="utility.hpp" />
     <ClInclude Include="v8_compat.hpp" />
-    <ClInclude Include="convert.hpp" />
-    <ClInclude Include="property.hpp" />
-    <ClInclude Include="function.hpp" />
-    <ClInclude Include="function.ipp" />
-    <ClInclude Include="object.hpp" />
-    <ClInclude Include="json.hpp" />
-    <ClInclude Include="ptr_traits.hpp" />
     <ClInclude Include="version.hpp" />
-    <ClInclude Include="class.ipp" />
-    <ClInclude Include="json.ipp" />
-    <ClInclude Include="throw_ex.ipp" />
-    <ClInclude Include="version.ipp" />
   </ItemGroup>
   <ItemGroup>
+    <None Include="class.ipp" />
+    <None Include="context_store.ipp" />
+    <None Include="function.ipp" />
+    <None Include="json.ipp" />
+    <None Include="native_dispatch.ipp" />
+    <None Include="string_utils.ipp" />
     <None Include="packages.config" />
+    <None Include="throw_ex.ipp" />
+    <None Include="version.ipp" />
   </ItemGroup>
 </Project>
