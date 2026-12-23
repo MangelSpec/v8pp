@@ -1,47 +1,28 @@
 # Node.js addons
 
-The library allows to create native C++ addons for [Node.js](http://nodejs.org/)
-version 0.11 and above, and [io.js](https://iojs.org/) version 1.0.
+The [eight native examples](../examples) use this checkout, a C++23 toolchain with
+exceptions, and Node's own V8 headers. Use a matching release of Node.js and
+[node-gyp](https://github.com/nodejs/node-gyp). The examples have been exercised
+with Node.js 24 on Linux.
 
-See [Addons documentation](http://nodejs.org/docs/v0.12.0/api/addons.html)
-for reference.
+Generate the header from the repository root, then build each example from its directory.
 
-Node.js native addons uses `node-gyp`(https://github.com/nodejs/node-gyp)
-build tool to make them with C++ compiler.
-
-This library is published as an NPM package: https://www.npmjs.com/package/v8pp
-and maybe used as an addon dependency in a way similar to NAN.
-
-To use `v8pp` in a native Node.js addon append it as a dependency in the addon
-`package.json` file:
-
-```json
-{
-	"dependencies": {
-		"v8pp": "^1.0"
-	}
-}
+```console
+cmake -DV8PP_HEADER_ONLY=ON -DV8PP_CONFIG_FILE=out/node/v8pp/config.hpp -P cmake/ConfigHeader.cmake
+cd "examples/01 hello world"
+node-gyp rebuild
+node hello.js
+node test.js
 ```
 
-This library uses C++11 with exceptions which should be enabled by overriding
-C++ compiler flags in `bindings.gyp` file:
-```
-{
-	'targets':
-	[
-		{
-			'target_name': 'addon',
-			'cflags_cc': ['-std=c++11', '-fexceptions'],
-			'msvs_settings': { 'VCCLCompilerTool': { 'ExceptionHandling': 1 } },
-			'xcode_settings': { 'GCC_ENABLE_CPP_EXCEPTIONS': 'YES' },
-			'defines!': ['V8_DEPRECATION_WARNINGS=1'],
-			'include_dirs': [ '<!(node -e require(\'v8pp\'))'],
-			'sources': ['hello.cc'],
-		}
-	]
-}
-```
+The first example prints `world`. Its test loads the addon in two successive workers.
+The remaining examples use `node test.js` as their driver. When using a local Node SDK, pass the matching
+`--nodedir` to node-gyp.
 
-Here is a side-by-side difference between Node and v8pp in amount of C++ code
-required to implement similar addons:
-https://github.com/pmed/v8pp/commit/34c6344bdb1bdf7f0b46db6ea15c8ddd20ac3824?diff=split
+The shared [gyp settings](../examples/v8pp.gypi) select C++23 and exceptions.
+Each example exports Node's versioned initializer so that a later worker can reuse a
+loaded library. The [shared helper](../examples/addon.hpp) propagates JavaScript
+exceptions and releases the example's bindings when the environment closes.
+Each example assumes it owns its isolate's v8pp bindings.
+Hosts with multiple addons sharing those bindings must coordinate cleanup across
+all users of the isolate. See [Node's addon lifecycle](https://nodejs.org/docs/latest-v24.x/api/addons.html).
