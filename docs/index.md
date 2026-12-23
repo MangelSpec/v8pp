@@ -14,4 +14,5 @@ description: Uncompleted documentation on v8pp usage and internals.
 * [Plugins](plugins.md)
 * [Node.js addons](addons.md)
 * [Compile-time configuration](config.md)
+* [C++23 engineering guide and adoption audit](cpp-style.md)
 * [Auto-generated Doxygen documentation](doc/html/index.html)

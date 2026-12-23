@@ -1,28 +1,28 @@
 # Plugins
 
-The library allows to use a simple loadable C++ plugins for V8 engine embedded
-in a program. A target platform should support dynamically loadable modules
-(i.e. `.so` or `.dll` libraries). The target application should contain
-[`v8pp::context`](./context.md) implementation from a
-[`v8pp/context.cpp`](../v8pp/context.cpp) file.
+An embedded [context](context.md) can load a native module with `require(name)`.
+Use `context::set_lib_path` to supply a UTF-8 search directory.
+The loader appends the [configured suffix](config.md) if needed and caches the
+returned value by name for that context. Moving a context transfers its cache.
 
-Each plugin should export an initialization procedure declared as
-`V8PP_PLUGIN_INIT(v8::Isolate* isolate)`. This init procedure adds bindings to
-the V8 `isolate` instance and should return an exported object:
+A plugin exports an unmangled initialization symbol returning a C++ V8 handle.
+Build the host and plugins against a single shared V8 runtime with matching
+C++ ABI and v8pp configuration. Catch native exceptions inside plugin entry
+points and report them through V8. See the [console](../plugins/console.cpp)
+and [file](../plugins/file.cpp) examples.
 
 ```c++
-// in a plugin shared library
+#include <v8pp/convert.hpp>
+
 V8PP_PLUGIN_INIT(v8::Isolate* isolate)
 {
-	return v8pp::to_v8(isolate, 42);
+    return v8pp::to_v8(isolate, 42);
 }
 ```
 
-The exported value retuned is availbale as a `require()` result in JavaScript:
+A script that calls `require("plugin")` receives `42` from this example.
 
-```js
-var plugin_exports = require('plugin');
-console.log(plugin_exports); // 42
-```
-
-See [`plugins`](../plugins) directory for samples.
+A callback can survive the context that loaded the plugin. `v8pp::cleanup`
+revokes bindings across the isolate. Keep plugin images loaded until the isolate
+and its C++ heap have been disposed. An owning `v8pp::context` does this automatically.
+For borrowed isolates, retain the result of `v8pp::dispose_bindings` through disposal.

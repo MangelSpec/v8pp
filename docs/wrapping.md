@@ -6,7 +6,7 @@ and `v8::FunctionTemplate` to call C++ functions from JavaScript.
 ## Wrapping C++ functions
 
 To create a new `v8::FunctionTemplate` for an arbitrary C++ function `func`
-use a function template `v8::Local<v8::FunctionTemplate> v8pp::wrap_function_template(v8::Isolate* isolate, F func)`
+use `v8pp::wrap_function_template(isolate, func)`.
 
 When a function generated from such a function template is being invoked in
 JavaScript, all function arguments will be converted from `v8::Value`s to
@@ -14,22 +14,23 @@ corresponding C++ values. Then the C++ function `func` will be called and its
 return type would be converted back to `v8::Value`. For the C++ function
 that returns `void` a `v8::Undefined` will be returned.
 
-If the wrapped C++ function throws an exception, a `v8::Exception::Error` will
-be returned into calling JavaScript code.
+The binding translates a C++ exception into a JavaScript error. If JavaScript
+has already thrown during the call, the original exception propagates instead.
 
-A function `v8::Local<v8::Function> v8pp::wrap_function(v8::Isolate* isolate, char const* name, F func)`
-is used to wrap a C++ function to a `v8::Function` value. The V8 function will
-be created as anonymous when `nullptr` or `""` string literal is supplied for
-its `name`:
+Use `v8pp::wrap_function(isolate, name, func)` to create a `v8::Function`.
+Pass an empty `std::string_view` for an anonymous function.
 
 ```c++
 // C++ code
-int f(int x) { return x * 2; }
+auto f = [](int x) { return x * 2; };
 
 v8::Isolate* isolate = v8::Isolate::GetCurrent();
 
-v8::Local<v8::Function> v8_fun = v8pp::wrap_function(isolate, "f", &f);
-isolate->GetCurrentContext()-> Global()->Set(v8pp::to_v8(isolate, "v8_fun"), v8_fun);
+auto v8_fun = v8pp::wrap_function(isolate, "f", f);
+if (!v8pp::set_option(isolate, isolate->GetCurrentContext()->Global(), "v8_fun", v8_fun))
+{
+	throw std::runtime_error("Could not publish v8_fun");
+}
 ```
 
 ```js
@@ -50,30 +51,32 @@ The `v8pp::module` class contains functions that allows binding to V8 for other
 `v8pp::modules`, C++ functions, lambdas, global variables, and classes wrapped
 with `v8pp::class_` template.
 
-These binding functions return reference to the `v8pp::module` instance to allow
-call chaining:
+The bindings return a reference to the `v8pp::module` for chaining. Keep `x`
+alive for as long as JavaScript can access the variable and the lambda capturing it.
 
 ```c++
 // C++ code
 v8::Isolate* isolate = v8::Isolate::GetCurrent();
 
 int x = 1;
-float fun(float a, float b) { return a + b; }
+auto fun = [](float a, float b) { return a + b; };
 
 v8pp::module module(isolate), submodule(isolate);
 
 submodule
 	.var("x", x)            // bind C++ variable x
-	.function("f", &fun)    // bind C++ function
+	.function("f", fun)     // bind C++ function
 	.function("g", [&x](int y) { return x + y; })
 	;
 
 module
 	.submodule("sub", submodule) // bind submodule
-	.const_("PI", 3.1415926)     // bind constant
+	.const_("PI", 3.1415926);    // bind constant
 
-// create a  module object and bind it to the global V8 object
-isolate->GetCurrentContext()-> Global()->Set(v8pp::to_v8(isolate, "module"), module.new_instance());
+if (!v8pp::set_option(isolate, isolate->GetCurrentContext()->Global(), "module", module.new_instance()))
+{
+	throw std::runtime_error("Could not publish module");
+}
 ```
 
 ```js
@@ -91,7 +94,7 @@ A class template in [`v8pp/class.hpp`](../v8pp/class.hpp) is used to register
 a wrapped C++ class in `v8pp` and to bind the class members into V8.
 
 Allowed `class_` bindings:
-  * literal constanst with `const_(name, const_value)`
+  * literal constants with `const_(name, const_value)`
   * class data members with `var(name, &Class::data_member)`
   * functions with `function(name, &Class::function_member)`
   * static class functions, free functions, lambdas with `function(name, function_or_lambda_ref)`
@@ -109,7 +112,7 @@ struct X
 
 struct Y : X
 {
-	X(int v, bool u) : X(u), var(v) {}
+	Y(int v, bool u) : X(u), var(v) {}
 	int var;
 	int fun() const { return var * 2;}
 	int get() const { return var; }
@@ -133,9 +136,9 @@ X_class
 	// set const property
 	.const_("str", "abc")
 	// set static property
-	.set_static("A", 1)
+	.static_("A", 1)
 	// set static const property
-	.set_static("B", 42, true)
+	.static_("B", 42, true)
 	;
 
 // Bind class Y
@@ -159,9 +162,14 @@ Y_class
 // Extend existing X bindings
 v8pp::class_<X>::extend(isolate).var("c", &X::c);
 
-// set class into the module template
+// Register both classes before publishing the module instance.
+v8pp::module module(isolate);
 module.class_("X", X_class);
 module.class_("Y", Y_class);
+if (!v8pp::set_option(isolate, isolate->GetCurrentContext()->Global(), "module", module.new_instance()))
+{
+	throw std::runtime_error("Could not publish classes");
+}
 ```
 
 ```javascript
@@ -187,7 +195,7 @@ assert(y.prop == 20);
 y.set(11);
 assert(y.get() == 11);
 assert(y.wprop == 11);
-y.wprop == 12;
+y.wprop = 12;
 assert(y.get() == 12);
 assert(y.ext_fun() == y.b);
 assert(module.Y.ext_fun(100) == 100);
@@ -207,11 +215,11 @@ struct X
 	explicit X(int x) : x(x) {}
 };
 
-v8pp::class_<X, Traits> X_class(isolate);
+v8pp::class_<X> X_class(isolate);
 X_class
-	.template ctor<int>()
+	.ctor<int>()
 	.auto_wrap_objects(true)
-	.property("x", &X::x)
+	.var("x", &X::x)
 	;
 
 context.class_("X", X_class);

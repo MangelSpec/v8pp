@@ -1,24 +1,21 @@
-# Compile time configuration
+# Compile-time configuration
 
-The library has a set of `#define` directives in
-[`v8pp/config.hpp`](../v8pp/config.hpp) header file to customize some options,
-mostly for [`plugins`](./plugins.md):
+CMake generates `v8pp/config.hpp` from [config.hpp.in](../v8pp/config.hpp.in).
+Set options at configure time. Use the same settings for the library, plugins
+and host. See [the build options](../README.md#cmake-options).
 
-  * `#define V8PP_ISOLATE_DATA_SLOT` - v8::Isolate data slot number internally
-    used by v8pp, see documentation for `v8::Isolate::GetNumberOfDataSlots()`,
-    `v8::Isolate::SetData()`, and `v8::Isolate::GetData()` functions.
+- `V8PP_ISOLATE_DATA_SLOT` reserves an isolate data slot for v8pp. Other code
+  must leave it available. Managed wrappers reserve a separate slot specified
+  by `V8PP_MANAGED_WRAPPERS_DATA_SLOT`.
+- `V8PP_PLUGIN_INIT_PROC_NAME` selects the exported plugin initialization symbol.
+  `V8PP_PLUGIN_SUFFIX` supplies the filename suffix for `require()`.
+  Use `V8PP_PLUGIN_INIT(v8::Isolate* isolate)` to define the entry point.
+- `V8PP_HEADER_ONLY` defaults to off. When enabled, compile `v8pp/context.cpp`
+  once in any host that uses `v8pp::context`.
+- `V8PP_PRETTIFY_TYPENAMES` controls the spelling of type names in diagnostics.
+  Type identity uses a separate per-type address.
+- `V8PP_ENABLE_DISPATCH_DIAGNOSTICS` adds per-thread dispatch counters.
+  Leave it off when timing production code.
 
-  * `#define V8PP_PLUGIN_INIT_PROC_NAME` - `v8pp` plugin initialization
-    procedure name.
-
-  * `#define V8PP_PLUGIN_SUFFIX` - default `v8pp` plugin filename suffix used
-    in `require(name)` implementation, `".dll"` on Windows platform, `".so"`
-    on others.
-
-  * `#define V8PP_EXPORT` and `#define V8PP_IMPORT` - platfrom-specific
-    defines for symbols export and import in loadable plugin modules.
-
-  * `#define V8PP_PLUGIN_INIT(isolate)` - a shortcurt delcaration for plugin
-    initialization function.
-
-  * `#define V8PP_HEADER_ONLY 1` - Use header-only implemenation, enabled by default.
+The [addon examples](addons.md) and Visual Studio solution can also generate
+the header with [ConfigHeader.cmake](../cmake/ConfigHeader.cmake) in script mode.
