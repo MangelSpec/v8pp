@@ -1,26 +1,27 @@
-#include <node.h>
-#include <v8pp/class.hpp>
+#include "addon.hpp"
+#include "myobject.h"
 #include <v8pp/function.hpp>
 #include <v8pp/object.hpp>
 
-#include "myobject.h"
+namespace {
 
-using namespace v8;
-
-static Local<Object> CreateObject(const FunctionCallbackInfo<Value>& args) {
-  MyObject* obj = new MyObject(args);
-  return v8pp::class_<MyObject>::import_external(args.GetIsolate(), obj);
+v8::Local<v8::Object> create_object(v8::FunctionCallbackInfo<v8::Value> const& args)
+{
+	return v8pp::class_<MyObject>::create_object(args.GetIsolate(), args);
 }
 
-void InitAll(Local<Object> exports, Local<Object> module) {
-  MyObject::Init();
-
-  Isolate* isolate = Isolate::GetCurrent();
-  v8pp::set_option(isolate, module, "exports", v8pp::wrap_function(isolate, "exports", &CreateObject));
-  node::AtExit([](void* param)
-  {
-      v8pp::cleanup(static_cast<Isolate*>(param));
-  }, isolate);
+bool bind_addon(v8::Isolate* isolate, v8::Local<v8::Object>, v8::Local<v8::Object> module)
+{
+	v8pp::class_<MyObject> binding(isolate);
+	binding.function("plusOne", &MyObject::plus_one);
+	auto const fn = v8pp::wrap_function(isolate, "exports", &create_object);
+	return !fn.IsEmpty() && v8pp::set_option(isolate, module, "exports", fn);
 }
 
-NODE_MODULE(addon, InitAll)
+} // namespace
+
+extern "C" NODE_MODULE_EXPORT void NODE_MODULE_INITIALIZER(
+	v8::Local<v8::Object> exports, v8::Local<v8::Value> module, v8::Local<v8::Context> context)
+{
+	example::initialize<bind_addon>(exports, module, context);
+}

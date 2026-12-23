@@ -1,36 +1,28 @@
-#include <node.h>
-#include <v8pp/module.hpp>
-#include <v8pp/class.hpp>
-#include <v8pp/function.hpp>
-#include <v8pp/object.hpp>
-
+#include "addon.hpp"
 #include "myobject.h"
+#include <v8pp/module.hpp>
 
-using namespace v8;
+namespace {
 
-Local<Object> CreateObject(const FunctionCallbackInfo<Value>& args) {
-  MyObject* obj = new MyObject(args);
-  return v8pp::class_<MyObject>::import_external(args.GetIsolate(), obj);
+v8::Local<v8::Object> create_object(v8::FunctionCallbackInfo<v8::Value> const& args)
+{
+	return v8pp::class_<MyObject>::create_object(args.GetIsolate(), args);
 }
 
-double Add(MyObject const& obj1, MyObject const& obj2) {
-  return obj1.value() + obj2.value();
+bool bind_addon(v8::Isolate* isolate, v8::Local<v8::Object> exports, v8::Local<v8::Object>)
+{
+	v8pp::class_<MyObject> binding(isolate);
+	v8pp::module addon(isolate);
+	addon.class_("MyObject", binding)
+		.function("createObject", &create_object)
+		.function("add", [](MyObject const& a, MyObject const& b) { return a.value() + b.value(); });
+	return exports->SetPrototype(isolate->GetCurrentContext(), addon.new_instance()).FromMaybe(false);
 }
 
-void InitAll(Local<Object> exports) {
-  Isolate* isolate = Isolate::GetCurrent();
+} // namespace
 
-  v8pp::class_<MyObject> MyObject_class(isolate);
-
-  v8pp::module addon(isolate);
-  addon.class_("MyObject", MyObject_class); 
-  addon.function("createObject", &CreateObject);
-  addon.function("add", &Add);
-  exports->SetPrototype(isolate->GetCurrentContext(), addon.new_instance());
-  node::AtExit([](void* param)
-  {
-      v8pp::cleanup(static_cast<Isolate*>(param));
-  }, isolate);
+extern "C" NODE_MODULE_EXPORT void NODE_MODULE_INITIALIZER(
+	v8::Local<v8::Object> exports, v8::Local<v8::Value> module, v8::Local<v8::Context> context)
+{
+	example::initialize<bind_addon>(exports, module, context);
 }
-
-NODE_MODULE(addon, InitAll)

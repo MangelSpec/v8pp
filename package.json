@@ -10,7 +10,12 @@
   "license": "BSL-1.0",
   "bugs": { "url": "https://github.com/pmed/v8pp/issues"  },
   "homepage": "https://github.com/pmed/v8pp#readme",
-  "files": ["docs", "examples", "v8pp/*.hpp", "v8pp/*.ipp", "v8pp/*.cpp", "include_dirs.js",
+  "files": [
+    "docs/CMakeLists.txt", "docs/Doxyfile.in", "docs/addons.md", "docs/config.md", "docs/context.md",
+    "docs/convert.md", "docs/cpp-style.md", "docs/exceptions.md", "docs/index.md", "docs/plugins.md",
+    "docs/utilities.md", "docs/wrapping.md",
+    "examples/*.hpp", "examples/*.gypi", "examples/*/binding.gyp", "examples/*/*.cc", "examples/*/*.h", "examples/*/*.js",
+    "cmake/ConfigHeader.cmake", "v8pp/config.hpp.in", "v8pp/*.hpp", "v8pp/*.ipp", "v8pp/*.cpp", "include_dirs.js",
     "COPYING", "LICENSE_1_0.txt", "README.md"
   ]
 }

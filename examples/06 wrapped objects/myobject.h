@@ -1,17 +1,13 @@
-#ifndef MYOBJECT_H
-#define MYOBJECT_H
+#pragma once
 
 #include <v8.h>
 
-class MyObject {
- public:
-  static void Init(v8::Local<v8::Object> exports);
+class MyObject
+{
+public:
+	explicit MyObject(v8::FunctionCallbackInfo<v8::Value> const& args);
+	double plus_one() noexcept { return ++value_; }
 
-  explicit MyObject(const v8::FunctionCallbackInfo<v8::Value>& args);
-
- private:
-  double PlusOne();
-  double value_;
+private:
+	double value_;
 };
-
-#endif
