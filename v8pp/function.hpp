@@ -23,6 +23,8 @@
 
 namespace v8pp::detail {
 
+struct class_info;
+
 struct callback_group
 {
 	struct record final : deferred_destruction
@@ -53,6 +55,8 @@ struct callback_group
 	};
 
 	bool live = true;
+	// The class owns this group. Revocation clears the observer before user cleanup can reenter.
+	class_info* binding = nullptr;
 	std::unordered_set<record*> records;
 	v8::Global<v8::ObjectTemplate> carrier_template;
 };
@@ -67,7 +71,7 @@ public:
 	class group
 	{
 	public:
-		group() = default;
+		explicit group(class_info& binding) { state_->binding = &binding; }
 		~group();
 		group(group const&) = delete;
 		group& operator=(group const&) = delete;
@@ -108,6 +112,7 @@ public:
 			return *static_cast<T*>(record_->payload);
 		}
 		[[nodiscard]] bool live() const noexcept { return record_->live(); }
+		[[nodiscard]] class_info* binding() const noexcept { return record_->class_group ? record_->class_group->binding : nullptr; }
 		[[nodiscard]] v8::Isolate* isolate() const noexcept { return record_->isolate; }
 		[[nodiscard]] size_t retirements() const noexcept { return record_->dispatch->retirements; }
 
@@ -183,7 +188,7 @@ private:
 // Only valid inside a native_dispatch_scope. It defers release of the owner
 // until the callback exits, so getters need neither an owner copy nor a new scope.
 template<typename T, typename Traits>
-T* borrow_receiver(v8::Isolate* isolate, v8::Local<v8::Value> value, v8::Local<v8::Object>* wrapper = nullptr);
+T* borrow_receiver(external_data::pin const& callback, v8::Local<v8::Value> value, v8::Local<v8::Object>* wrapper = nullptr);
 
 struct conversion_guard
 {
@@ -200,7 +205,7 @@ struct conversion_guard
 		{
 			// A conversion can unregister the receiver, reuse its native address
 			// and change a delegate's prototype. Check the original wrapper.
-			if (retirements != callback.retirements() && !borrow_receiver<T, Traits>(callback.isolate(), wrapper))
+			if (retirements != callback.retirements() && !borrow_receiver<T, Traits>(callback, wrapper))
 			{
 				throw std::runtime_error("native receiver was retired during conversion");
 			}
@@ -330,7 +335,7 @@ auto invoke_function(v8::FunctionCallbackInfo<v8::Value> const& args, conversion
 	if constexpr (std::is_member_function_pointer_v<F>)
 	{
 		using class_type = std::decay_t<typename traits::class_type>;
-		auto* obj = borrow_receiver<class_type, Traits>(args.GetIsolate(), Overloaded ? guard.wrapper : args.This(), &guard.wrapper);
+		auto* obj = borrow_receiver<class_type, Traits>(guard.callback, Overloaded ? guard.wrapper : args.This(), &guard.wrapper);
 		if (!obj)
 		{
 			if constexpr (Overloaded)

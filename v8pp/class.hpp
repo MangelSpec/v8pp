@@ -347,10 +347,16 @@ class class_;
 namespace detail {
 
 template<typename T, typename Traits>
-T* borrow_receiver(v8::Isolate* isolate, v8::Local<v8::Value> value, v8::Local<v8::Object>* wrapper)
+T* borrow_receiver(external_data::pin const& callback, v8::Local<v8::Value> value, v8::Local<v8::Object>* wrapper)
 {
-	count_dispatch(&dispatch_counts::expected_class_lookups);
-	auto& registry = classes::find<Traits>(isolate, type_id<T>());
+	auto* binding = callback.binding();
+	if (!binding || binding->retired || binding->type != type_id<T>() || binding->traits != type_id<Traits>())
+	{
+		// Standalone functions and members declared on a different class use the isolate registry.
+		count_dispatch(&dispatch_counts::expected_class_lookups);
+		binding = &classes::find<Traits>(callback.isolate(), type_id<T>());
+	}
+	auto& registry = *static_cast<object_registry<Traits>*>(binding);
 	return static_cast<T*>(registry.borrow_receiver(value, wrapper));
 }
 
@@ -405,7 +411,7 @@ struct iterator_factory
 			auto& registry = classes::find<Traits>(isolate, type_id<T>());
 			auto registry_pin = registry.shared_from_this();
 			conversion_guard guard{ callback, try_catch };
-			auto* self = borrow_receiver<T, Traits>(isolate, args.This(), &guard.wrapper);
+			auto* self = borrow_receiver<T, Traits>(guard.callback, args.This(), &guard.wrapper);
 			if (!self)
 			{
 				throw std::runtime_error("calling [Symbol.iterator] on null instance");
@@ -479,7 +485,7 @@ struct iterator_factory
 				throw std::runtime_error("could not read native iterator container");
 			}
 			conversion_guard guard{ callback, try_catch };
-			if (!borrow_receiver<T, Traits>(isolate, container, &guard.wrapper))
+			if (!borrow_receiver<T, Traits>(guard.callback, container, &guard.wrapper))
 			{
 				throw std::runtime_error("native iterator container has been retired");
 			}
@@ -553,7 +559,7 @@ struct to_primitive_invoker
 			native_dispatch_scope dispatch(isolate);
 			external_data::pin callback_data(args.Data());
 			conversion_guard guard{ callback_data, try_catch };
-			auto* self = borrow_receiver<T, Traits>(isolate, args.This(), &guard.wrapper);
+			auto* self = borrow_receiver<T, Traits>(guard.callback, args.This(), &guard.wrapper);
 			if (!self)
 			{
 				throw std::runtime_error("calling [Symbol.toPrimitive] on null instance");
@@ -1316,7 +1322,7 @@ private:
 		{
 			detail::native_dispatch_scope dispatch(isolate);
 			detail::external_data::pin callback(info.Data());
-			auto* self = detail::borrow_receiver<T, Traits>(isolate, detail::property_receiver(info));
+			auto* self = detail::borrow_receiver<T, Traits>(callback, detail::property_receiver(info));
 			if (!self)
 			{
 				throw std::runtime_error("accessing member on non-existent C++ object");
@@ -1345,7 +1351,7 @@ private:
 	static void assign_member(v8::Local<v8::Object> receiver, v8::Local<v8::Value> value, detail::conversion_guard guard)
 	{
 		auto* isolate = guard.callback.isolate();
-		auto* self = detail::borrow_receiver<T, Traits>(isolate, receiver, &guard.wrapper);
+		auto* self = detail::borrow_receiver<T, Traits>(guard.callback, receiver, &guard.wrapper);
 		if (!self)
 		{
 			throw std::runtime_error("setting member on non-existent C++ object");
@@ -1398,7 +1404,7 @@ private:
 		{
 			detail::native_dispatch_scope dispatch(isolate);
 			detail::external_data::pin callback(args.Data());
-			auto* self = detail::borrow_receiver<T, Traits>(isolate, args.This());
+			auto* self = detail::borrow_receiver<T, Traits>(callback, args.This());
 			if (!self)
 			{
 				throw std::runtime_error("accessing member on non-existent C++ object");
@@ -1491,7 +1497,7 @@ private:
 			}
 			else
 			{
-				auto* obj = detail::borrow_receiver<GetClass, Traits>(isolate, args.This());
+				auto* obj = detail::borrow_receiver<GetClass, Traits>(callback, args.This());
 				if (!obj)
 				{
 					throw std::runtime_error("accessing property on non-existent C++ object");

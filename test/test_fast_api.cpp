@@ -273,7 +273,23 @@ void test_fast_api()
 	auto counts = v8pp::detail::read_dispatch_counts();
 	check_eq("fast-tagged members used checked dispatch", counts.checked_member_entries, 30000u);
 	check_eq("no unchecked optimized dispatch ran", counts.optimized_member_entries, 0u);
+	check_eq("class callbacks reuse their registered class", counts.expected_class_lookups, 0u);
+	check_eq("class callbacks still authenticate each receiver", counts.receiver_checks, 30000u);
 #endif
+	context.function("readSecond", v8pp::fast_fn<&SecondBase::read>);
+	check_eq("standalone member calls can resolve a secondary base",
+		run_script<int>(context, "var savedRead = receiver.read; readSecond.call(receiver)"), 11);
+#if V8PP_ENABLE_DISPATCH_DIAGNOSTICS
+	check_eq("a standalone member looks up the declaring class", v8pp::detail::read_dispatch_counts().expected_class_lookups, 1u);
+#endif
+	v8pp::class_<SecondBase>::destroy(isolate);
+	v8pp::class_<SecondBase> rebound(isolate);
+	rebound.ctor<>();
+	context.class_("Rebound", rebound);
+	check("a saved class method cannot use a replacement registration", run_script<bool>(context, R"(
+		var fresh = new Rebound();
+		try { savedRead.call(fresh); false; } catch (e) { e.message.includes("retired") && readSecond.call(fresh) === 3; }
+	)"));
 	check_eq("fast-tagged module alias works before reset", run_script<int>(context, "var savedFast = fast_add; savedFast(2, 4)"), 6);
 	v8pp::cleanup(isolate);
 	check("fast-tagged function alias is revoked", run_script<bool>(context, R"(

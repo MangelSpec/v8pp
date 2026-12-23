@@ -21,7 +21,7 @@ static V8PP_IMPL std::string pointer_str(void const* ptr)
 	return buf;
 }
 
-V8PP_IMPL class_info::class_info(type_info const& type, type_info const& traits) : type(type), traits(traits)
+V8PP_IMPL class_info::class_info(type_info const& type, type_info const& traits) : type(type), traits(traits), callbacks(*this)
 {
 }
 
