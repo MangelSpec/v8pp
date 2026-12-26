@@ -2016,7 +2016,7 @@ requires detail::is_local_value<std::remove_cvref_t<std::invoke_result_t<Mapper&
 [[nodiscard]] v8::Local<v8::Array> to_array(v8::Isolate* isolate, Range&& range, Mapper&& map)
 {
 	detail::array_builder result(isolate);
-	auto const project = [&map, &result](auto&& item) -> v8::Local<v8::Value>
+	auto const project = [&](auto&& item) -> v8::Local<v8::Value>
 	{
 		if constexpr (std::is_member_pointer_v<std::remove_cvref_t<Mapper>>)
 		{

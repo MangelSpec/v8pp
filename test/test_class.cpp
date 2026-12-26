@@ -1445,9 +1445,12 @@ struct snapshot_casts : v8pp::raw_ptr_traits
 		else if constexpr (std::same_as<T, Base>)
 		{
 			++result->adjustments;
-			if (std::same_as<U, void> && result->reject_final_cast)
+			if constexpr (std::same_as<U, void>)
 			{
-				return nullptr;
+				if (result->reject_final_cast)
+				{
+					return nullptr;
+				}
 			}
 		}
 		return result;
