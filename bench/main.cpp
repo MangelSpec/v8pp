@@ -15,6 +15,7 @@ v8pp::context v8pp::bench::make_context()
 }
 
 void bench_property_scale(v8pp::bench::property_case const& test);
+void bench_numeric_calls();
 
 constexpr char property_scale_usage[] = "--property-scale <10000|100000> <base|derived|mixed> <sequential|shuffled> "
 										"[value|label|child|child-label|fast-value|member|fast-member]";
@@ -91,6 +92,7 @@ try
 					  << "Options:\n"
 					  << "  --help,-h      Print this message and exit\n"
 					  << "  --version,-v   Print V8 and v8pp version\n"
+					  << "  --numeric-calls  Compare ordinary, fast_fn and optimized integer calls\n"
 					  << "  " << property_scale_usage << '\n'
 					  << "                 Measure shared native property reads over a live population\n"
 					  << "  " << binding_scale_usage << '\n'
@@ -106,6 +108,11 @@ try
 	}
 
 	std::string_view const option = argc > 1 ? argv[1] : "";
+	if (option == "--numeric-calls" && argc != 2)
+	{
+		std::cerr << "Use --numeric-calls without additional arguments\n";
+		return EXIT_FAILURE;
+	}
 	bool const binding_scale = option == "--binding-scale";
 	bool const scaled = binding_scale || option == "--property-scale";
 	if (scaled && !valid_scale_arguments(argc, argv, binding_scale))
@@ -119,7 +126,11 @@ try
 	std::cout << "v8pp version " << v8pp::version() << "\n";
 	std::cout << "Wrapper backend: " << (runtime.managed_platform() ? "managed" : "portable") << '\n';
 
-	if (scaled)
+	if (option == "--numeric-calls")
+	{
+		bench_numeric_calls();
+	}
+	else if (scaled)
 	{
 		int const count = std::string_view(argv[2]) == "10000" ? 10'000 : 100'000;
 		bench_property_scale(
