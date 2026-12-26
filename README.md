@@ -39,6 +39,7 @@ project conventions, compatibility decisions and performance checks.
 - Default parameters with `v8pp::defaults()`
 - `v8pp::fast_fn` registrations currently use checked callbacks for both
   member and receiver-free bindings
+- [`v8pp::wrap_fast_function`](docs/wrapping.md#opting-in-to-numeric-fast-calls) opts non-reentrant integer functions into optimized V8 calls
 - `const_property` — evaluated once at wrap time, stored as read-only own property
 - `v8pp::promise<T>` — synchronous wrapper around `v8::Promise::Resolver`
 - Symbol protocol support (`Symbol.toStringTag`, `Symbol.toPrimitive`, `Symbol.iterator`)

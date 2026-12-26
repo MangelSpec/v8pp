@@ -4,9 +4,12 @@
 #include <cstddef>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
@@ -534,6 +537,164 @@ v8::Local<v8::Function> wrap_function(v8::Isolate* isolate, std::string_view nam
 		fn->SetName(to_v8_name(isolate, name));
 	}
 	return fn;
+}
+
+namespace detail {
+
+template<auto FuncPtr, typename Signature = decltype(FuncPtr)>
+struct numeric_callback;
+
+template<auto FuncPtr, typename R, typename... Args>
+struct numeric_callback<FuncPtr, R (*)(Args...) noexcept>
+{
+	[[noreturn]] static void reject_arity(size_t actual)
+	{
+		throw std::runtime_error("Argument count does not match function definition. Expected " + std::to_string(sizeof...(Args)) +
+			" but got " + std::to_string(actual));
+	}
+
+	static uint32_t word(v8::Isolate* isolate, v8::Local<v8::Value> value)
+	{
+		uint32_t result;
+		if (!value->IsNumber() || !value->Uint32Value(isolate->GetCurrentContext()).To(&result))
+		{
+			throw invalid_argument(isolate, value, "Number");
+		}
+		return result;
+	}
+
+	// Match V8's 32-bit conversion in every tier. A specialization of just one
+	// convert<T> member cannot be detected from the converter's type.
+	static void invoke_checked(v8::FunctionCallbackInfo<v8::Value> const& args)
+	{
+		if (static_cast<size_t>(args.Length()) != sizeof...(Args))
+		{
+			reject_arity(args.Length());
+		}
+		auto const convert = [&args]<size_t... I>(std::index_sequence<I...>)
+		{
+			return std::tuple<Args...>{ static_cast<Args>(word(args.GetIsolate(), args[I]))... };
+		};
+		args.GetReturnValue().Set(std::apply(FuncPtr, convert(std::index_sequence_for<Args...>{})));
+	}
+
+	static void checked(v8::FunctionCallbackInfo<v8::Value> const& args)
+	{
+		count_dispatch(&dispatch_counts::checked_numeric_entries);
+		forward_function<raw_ptr_traits, decltype(&invoke_checked)>(args);
+	}
+
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+	static double optimized(v8::Local<v8::Object>, Args... args, v8::FastApiCallbackOptions& options)
+	{
+		// Optimized code can outlive cleanup. Never enter user code or drain a destructor
+		// on a retry. Every valid result is an integer, so NaN is a private retry signal.
+		auto* entry = static_cast<callback_group::record*>(aligned_pointer(options.data.As<v8::Object>(), 0));
+		if (!entry || !entry->live() || entry->dispatch->first_pending)
+		{
+			count_dispatch(&dispatch_counts::numeric_retries);
+			return std::numeric_limits<double>::quiet_NaN();
+		}
+		native_dispatch_scope dispatch(options.isolate);
+		external_data::pin callback(options.data);
+		count_dispatch(&dispatch_counts::optimized_numeric_entries);
+		return FuncPtr(args...);
+	}
+
+	static v8::Local<v8::Function> make(v8::Isolate* isolate, v8::Local<v8::Value> data, v8::Local<v8::Function> fallback)
+	{
+		auto context = isolate->GetCurrentContext();
+		static auto const fast = v8::CFunction::Make(&optimized);
+		auto tmpl = v8::FunctionTemplate::New(
+			isolate, &checked, data, {}, 0, v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect, &fast);
+		v8::Local<v8::Function> invoke;
+		if (!tmpl->GetFunction(context).ToLocal(&invoke))
+		{
+			return {};
+		}
+		auto reject = wrap_function(
+			isolate, {}, [](v8::FunctionCallbackInfo<v8::Value> const& args) { reject_arity(args[0].As<v8::Uint32>()->Value()); });
+		if (reject.IsEmpty())
+		{
+			return {};
+		}
+		// V8 drops extra arguments before a fast call. Keep the arity check and
+		// the ordinary callback outside it, without exposing either native entry.
+		v8::ScriptCompiler::Source adapter_source(v8::String::NewFromUtf8Literal(isolate, R"(
+			"use strict";
+			const fast = arguments[0], checked = arguments[1], reject = arguments[2], n = arguments[3];
+			return { invoke() {
+				if (arguments.length !== n) return reject(arguments.length);
+				const a = arguments[0], b = n === 1 ? 0 : arguments[1];
+				if (typeof a === "number" && typeof b === "number") {
+					const result = n === 1 ? fast(a) : fast(a, b);
+					if (result === result) return result;
+				}
+				return n === 1 ? checked(a) : checked(a, b);
+			}}.invoke;
+		)"));
+		v8::Local<v8::Function> factory;
+		v8::Local<v8::Value> params[]{ invoke, fallback, reject, v8::Integer::New(isolate, sizeof...(Args)) };
+		v8::Local<v8::Value> result;
+		if (!v8::ScriptCompiler::CompileFunction(context, &adapter_source).ToLocal(&factory) ||
+			!factory->Call(context, v8::Undefined(isolate), 4, params).ToLocal(&result))
+		{
+			return {};
+		}
+		return result.As<v8::Function>();
+	}
+#endif
+};
+
+} // namespace detail
+
+/// Opt in a noexcept integer function that never enters V8, allocates on the JS heap or runs JavaScript.
+/// The function takes one or two int32_t or uint32_t values and returns either type.
+/// All entries use V8's integer semantics independently of convert<T> specializations.
+template<auto FuncPtr>
+requires(detail::is_fast_numeric_function<decltype(FuncPtr)> && FuncPtr != nullptr)
+[[nodiscard]] v8::Local<v8::Function> wrap_fast_function(v8::Isolate* isolate, std::string_view name = {})
+{
+	using callback = detail::numeric_callback<FuncPtr>;
+	v8::EscapableHandleScope scope(isolate);
+	auto context = isolate->GetCurrentContext();
+	if (context.IsEmpty())
+	{
+		return {};
+	}
+	// Registration may invoke embedder hooks. Own the name before those calls,
+	// and do not run the caller's queued Promise jobs to build the adapter.
+	auto display_name = name.empty() ? v8::String::Empty(isolate) : to_v8_name(isolate, name);
+	v8::Isolate::SuppressMicrotaskExecutionScope suppress(isolate, context->GetMicrotaskQueue());
+	auto data = detail::external_data::set(isolate, &callback::invoke_checked);
+	detail::external_data::pin registration(data);
+	v8::Local<v8::Function> fn;
+	if (!v8::Function::New(context, &callback::checked, data, 0, v8::ConstructorBehavior::kThrow).ToLocal(&fn))
+	{
+		return {};
+	}
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+	if (context->IsCodeGenerationFromStringsAllowed())
+	{
+		fn = callback::make(isolate, data, fn);
+		if (fn.IsEmpty())
+		{
+			return {};
+		}
+	}
+#endif
+	// Generated methods may share V8's function metadata. Name each instance separately.
+	if (!fn->DefineOwnProperty(
+			   context, v8::String::NewFromUtf8Literal(isolate, "name"), display_name, v8::PropertyAttribute(v8::ReadOnly | v8::DontEnum))
+			.FromMaybe(false))
+	{
+		return {};
+	}
+	if (!registration.live())
+	{
+		throw std::runtime_error("native binding was retired during numeric function registration");
+	}
+	return scope.Escape(fn);
 }
 
 } // namespace v8pp
