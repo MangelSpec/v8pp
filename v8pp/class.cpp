@@ -6,6 +6,14 @@
 
 namespace v8pp::detail {
 
+#if V8PP_ENABLE_DISPATCH_DIAGNOSTICS
+dispatch_counts& current_dispatch_counts() noexcept
+{
+	static thread_local dispatch_counts counts;
+	return counts;
+}
+#endif
+
 template class object_registry<raw_ptr_traits>;
 
 template class object_registry<shared_ptr_traits>;

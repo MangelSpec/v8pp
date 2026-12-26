@@ -43,12 +43,40 @@ class classes;
 
 struct class_info : std::enable_shared_from_this<class_info>
 {
+	// The built-in registries can live in a DLL with different addresses
+	// for its type tokens. Custom traits still require exact type identity.
+	enum class pointer_kind : uint8_t
+	{
+		custom,
+		raw,
+		shared
+	};
+
+	template<typename Traits>
+	static constexpr pointer_kind kind_of =
+		std::same_as<Traits, raw_ptr_traits> ? pointer_kind::raw :
+											   (std::same_as<Traits, shared_ptr_traits> ? pointer_kind::shared : pointer_kind::custom);
+
+	template<typename Traits>
+	[[nodiscard]] bool uses_traits() const noexcept
+	{
+		if constexpr (kind_of<Traits> == pointer_kind::custom)
+		{
+			return traits == type_id<Traits>();
+		}
+		else
+		{
+			return kind == kind_of<Traits>;
+		}
+	}
+
 	type_info const type;
 	type_info const traits;
 	bool retired = false;
+	pointer_kind const kind;
 	external_data::group callbacks;
 
-	class_info(type_info const& type, type_info const& traits);
+	class_info(type_info const& type, type_info const& traits, pointer_kind kind);
 	virtual ~class_info() = default;
 	virtual void retire() = 0;
 
@@ -392,7 +420,7 @@ template<typename T, typename Traits>
 T* borrow_receiver(external_data::pin const& callback, v8::Local<v8::Value> value, v8::Local<v8::Object>* wrapper)
 {
 	auto* binding = callback.binding();
-	if (!binding || binding->retired || binding->type != type_id<T>() || binding->traits != type_id<Traits>())
+	if (!binding || binding->retired || binding->type != type_id<T>() || !binding->uses_traits<Traits>())
 	{
 		// Standalone functions and members declared on a different class use the isolate registry.
 		count_dispatch(&dispatch_counts::expected_class_lookups);

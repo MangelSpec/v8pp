@@ -21,7 +21,8 @@ static V8PP_IMPL std::string pointer_str(void const* ptr)
 	return buf;
 }
 
-V8PP_IMPL class_info::class_info(type_info const& type, type_info const& traits) : type(type), traits(traits), callbacks(*this)
+V8PP_IMPL class_info::class_info(type_info const& type, type_info const& traits, pointer_kind kind)
+	: type(type), traits(traits), kind(kind), callbacks(*this)
 {
 }
 
@@ -92,7 +93,7 @@ V8PP_IMPL void weak_wrapper::make_weak(v8::Global<v8::Object>& handle)
 
 template<typename Traits>
 V8PP_IMPL object_registry<Traits>::object_registry(classes& state, v8::Isolate* isolate, type_info const& type, dtor_function&& dtor)
-	: class_info(type, type_id<Traits>())
+	: class_info(type, type_id<Traits>(), kind_of<Traits>)
 	, state_(state)
 	, isolate_(isolate)
 	, dtor_(std::make_shared<dtor_function>(std::move(dtor)))
@@ -711,7 +712,7 @@ V8PP_IMPL typename object_registry<Traits>::pointer_type object_registry<Traits>
 			registration = state->find_registration(value, has_managed_wrappers(isolate), {});
 		}
 	}
-	if (registration && registration->registry->type == type && registration->registry->traits == type_id<Traits>())
+	if (registration && registration->registry->type == type && registration->registry->uses_traits<Traits>())
 	{
 		return static_cast<object_registry*>(registration->registry)->template unwrap<false>(*registration);
 	}
