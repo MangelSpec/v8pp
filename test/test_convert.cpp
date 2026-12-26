@@ -3,6 +3,8 @@
 
 #include "test.hpp"
 
+#include <sstream>
+#include <iterator>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -972,6 +974,86 @@ void test_convert_span(v8::Isolate* isolate)
 	}
 }
 
+namespace {
+
+struct array_entry
+{
+	v8::Local<v8::Value> value;
+	int& visits;
+	bool fail = false;
+
+	friend v8::Local<v8::Value> to_v8(v8::Isolate* isolate, array_entry const& entry)
+	{
+		++entry.visits;
+		if (entry.fail)
+		{
+			isolate->ThrowException(entry.value);
+		}
+		return entry.value;
+	}
+};
+
+void test_iterator_arrays(v8::Isolate* isolate)
+{
+	auto const empty = v8pp::to_v8(isolate, std::initializer_list<int>{});
+	check("an empty initializer list produces an array", !empty.IsEmpty() && empty->Length() == 0);
+
+	std::istringstream input("3 1 4");
+	auto const streamed = v8pp::to_v8(isolate, std::istream_iterator<int>(input), std::istream_iterator<int>{});
+	check_eq("input iterators are consumed once", v8pp::from_v8<std::vector<int>>(isolate, streamed), std::vector{ 3, 1, 4 });
+
+	struct cursor
+	{
+		int value;
+		bool operator!=(cursor end) const { return value != end.value; }
+		int operator*() const { return value; }
+		void operator++() { ++value; }
+	};
+	auto const legacy = v8pp::to_v8(isolate, cursor{ 2 }, cursor{ 4 });
+	check_eq("iterators without traits or equality", v8pp::from_v8<std::vector<int>>(isolate, legacy), std::vector{ 2, 3 });
+
+	auto const marker = v8::Object::New(isolate);
+	{
+		struct sized_sequence
+		{
+			using value_type = int;
+			v8::Isolate* isolate;
+			v8::Local<v8::Object> error;
+			std::vector<int> values{ 42 };
+			mutable bool started = false;
+			auto size() const
+			{
+				isolate->ThrowException(error);
+				return values.size();
+			}
+			auto begin() const
+			{
+				started = true;
+				return values.begin();
+			}
+			auto end() const { return values.end(); }
+			void emplace_back(int n) { values.emplace_back(n); }
+		};
+		sized_sequence const items{ isolate, marker };
+		v8::TryCatch caught(isolate);
+		auto const result = v8pp::to_v8(isolate, items);
+		check("a size failure prevents iteration", !items.started);
+		check("a size failure discards the array and preserves the exception",
+			result.IsEmpty() && caught.HasCaught() && caught.Exception() == marker);
+	}
+
+	int visits = 0;
+	array_entry const item{ marker, visits };
+	array_entry const failure{ marker, visits, true };
+	v8::TryCatch caught(isolate);
+	auto const result = v8pp::to_v8(isolate, { item, failure, item });
+	check(
+		"throwing with a nonempty result preserves the exception", result.IsEmpty() && caught.HasCaught() && caught.Exception() == marker);
+	check_eq("a throwing converter stops iteration", visits, 2);
+}
+
+} // namespace
+
 void test_conversion_failures(v8pp::context& context)
 {
 	struct Item
@@ -1146,5 +1228,6 @@ void test_convert()
 	test_convert_chrono(isolate);
 	test_convert_arraybuffer(isolate);
 	test_convert_span(isolate);
+	test_iterator_arrays(isolate);
 	test_conversion_failures(context);
 }
