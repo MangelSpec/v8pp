@@ -38,6 +38,51 @@ if (!v8pp::set_option(isolate, isolate->GetCurrentContext()->Global(), "v8_fun",
 var r = v8_fun(2); // 4
 ```
 
+### Opting in to numeric fast calls
+
+Use `wrap_fast_function` for a frequently called, non-reentrant free function.
+It must be `noexcept`, take one or two `int32_t` or `uint32_t` arguments and
+return one of those types. **The function must never enter V8**, including
+indirectly through another callback, allocation on the JavaScript heap,
+cleanup or a destructor. Use `context::function` for general callbacks.
+
+```c++
+uint32_t next_index(uint32_t index, uint32_t step) noexcept
+{
+    return index + step;
+}
+
+// In the entered context and a live handle scope
+auto next = v8pp::wrap_fast_function<&next_index>(ctx.isolate(), "next");
+if (!next.IsEmpty())
+{
+    ctx.value("next", next);
+}
+```
+
+Registration runs a fixed JavaScript factory in the current context when
+the optimized entry is available. Register where JavaScript execution is
+allowed and provide the host's usual microtasks scope for `kScoped` isolates.
+Registration leaves queued Promise jobs for the host's next checkpoint.
+V8 creation failures return an empty handle. Cleanup from an embedder hook
+during registration throws `std::runtime_error` before publication.
+
+The resulting function cannot be used with `new`. Its JavaScript adapter
+checks arity and types before optimized calls. A revoked callback and
+pending native cleanup use checked dispatch. The integer result keeps the
+adapter's internal retry signal distinct from every valid return value.
+
+Both entries accept JavaScript numbers and use V8's 32-bit integer conversion.
+They bypass `convert<T>` specializations for arguments and results. Use
+`wrap_function` or `context::function` when you need custom conversions.
+
+The optimized entry requires native x64, V8 12.9 or later with
+`v8-fast-api-calls.h` and indirect handles. Older SDKs and contexts that
+disable string code generation keep the checked path. V8 decides when to
+optimize. For cold calls or a JIT-disabled isolate the adapter may cost more
+than an ordinary binding. Compare warmed calls with
+`v8pp_bench --numeric-calls`. Use a separate diagnostic build to check which
+entry V8 actually selected.
 
 ## Wrapping C++ objects
 

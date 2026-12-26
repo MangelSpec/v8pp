@@ -57,8 +57,150 @@ static_assert(v8pp::detail::is_fast_arg_type_v<uint64_t>);
 static_assert(!v8pp::detail::is_fast_arg_type_v<std::string>);
 static_assert(!v8pp::detail::is_fast_arg_type_v<v8::Isolate*>);
 
+namespace {
+
+int32_t numeric_identity(int32_t value) noexcept
+{
+	return value;
+}
+
+template<auto Function>
+concept can_wrap_numeric = requires(v8::Isolate* isolate) { v8pp::wrap_fast_function<Function>(isolate); };
+
+static_assert(can_wrap_numeric<&numeric_identity>);
+static_assert(!can_wrap_numeric<&fast_add>);
+static_assert(!can_wrap_numeric<&fast_negate>);
+
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+void test_numeric_registration()
+{
+	bool ran = false;
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	auto install = [isolate](std::string_view name, v8::BeforeCallEnteredCallback hook)
+	{
+		struct hook_scope
+		{
+			hook_scope(v8::Isolate* isolate, v8::BeforeCallEnteredCallback hook) : isolate(isolate), hook(hook)
+			{
+				isolate->AddBeforeCallEnteredCallback(hook);
+			}
+			~hook_scope() { isolate->RemoveBeforeCallEnteredCallback(hook); }
+			hook_scope(hook_scope const&) = delete;
+			hook_scope& operator=(hook_scope const&) = delete;
+			v8::Isolate* isolate;
+			v8::BeforeCallEnteredCallback hook;
+		};
+		hook_scope guard{ isolate, hook };
+		return v8pp::wrap_fast_function<&numeric_identity>(isolate, name);
+	};
+	static thread_local std::string name;
+	name = "initial";
+	isolate->EnqueueMicrotask([](void* data) { *static_cast<bool*>(data) = true; }, &ran);
+	auto fn = install(name, [](v8::Isolate*) { name.front() = 'X'; });
+	bool const early = ran;
+	isolate->PerformMicrotaskCheckpoint();
+	check("registration leaves queued microtasks for the host checkpoint", !early && ran);
+	context.value("alias", fn);
+	check("registration copies the name before invoking embedder hooks", run_script<bool>(context, "alias.name === 'initial'"));
+	check_ex<std::runtime_error>("cleanup during registration prevents publication",
+		[&install] { (void)install("retired", [](v8::Isolate* current) { v8pp::cleanup(current); }); });
+}
+#endif
+
+void test_numeric_callbacks()
+{
+	static unsigned numeric_calls = 0;
+	struct counter
+	{
+		static uint32_t add(uint32_t a, uint32_t b) noexcept
+		{
+			++numeric_calls;
+			return a + b;
+		}
+	};
+	bool drained = false;
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	numeric_calls = 0;
+	context.value("add", v8pp::wrap_fast_function<&counter::add>(isolate, "add"));
+	context.value("integer", v8pp::wrap_fast_function<&numeric_identity>(isolate, "integer"));
+	check("integer calls preserve the full range and reject construction", run_script<bool>(context, R"(
+		(() => {
+			if (add.name !== "add" || add.length !== 0 || "prototype" in add ||
+				add(-1, 0) !== 4294967295 || add(4294967295, 2) !== 1 ||
+				integer(4294967295) !== -1 || integer(-2.75) !== -2 ||
+				integer(NaN) !== 0 || integer(Infinity) !== 0) return false;
+			try { new add(1, 2); return false; } catch (e) { return e instanceof TypeError; }
+		})()
+	)"));
+
+	check("wrong arity and non-numeric inputs never reach the native function", run_script<bool>(context, R"(
+		(() => {
+			for (const values of [[], [1], [1, 2, 3, 4], ["2", 3], [1, null], [2, true], [1n, 2]]) {
+				try { add(...values); return false; } catch (e) {
+					if (!(e instanceof Error)) return false;
+					if (values.length !== 2 && !e.message.endsWith("Expected 2 but got " + values.length)) return false;
+				}
+			}
+			return true;
+		})()
+	)"));
+	check_eq("only the two valid additions ran", numeric_calls, 2u);
+
+	auto entered = isolate->GetCurrentContext();
+	bool const allowed = entered->IsCodeGenerationFromStringsAllowed();
+	entered->AllowCodeGenerationFromStrings(false);
+	auto restricted = v8pp::wrap_fast_function<&counter::add>(isolate, "restricted");
+	entered->AllowCodeGenerationFromStrings(allowed);
+	context.value("restricted", restricted);
+	check_eq("a context with string compilation disabled still has a checked binding", run_script<int>(context, "restricted(1, 2)"), 3);
+
+#if V8PP_ENABLE_DISPATCH_DIAGNOSTICS
+	v8pp::detail::reset_dispatch_counts();
+#endif
+	check_eq("a saved numeric function warms up with the right result", run_script<int>(context, R"(
+		const savedAdd = add;
+		function increment(n) { return savedAdd(n, 1); }
+		let total = 0;
+		for (let i = 0; i < 100000; ++i) total = increment(total);
+		total
+	)"),
+		100000);
+#if V8PP_ENABLE_DISPATCH_DIAGNOSTICS
+	auto const counts = v8pp::detail::read_dispatch_counts();
+	check_eq("each warmed call chose one entry", counts.optimized_numeric_entries + counts.checked_numeric_entries, 100000u);
+#endif
+	v8pp::detail::defer_native_destruction(isolate, [&drained] { drained = true; });
+	check_eq("a pending destructor selects checked dispatch", run_script<int>(context, "increment(41)"), 42);
+	check("the pending destructor ran", drained);
+	check_eq("retry invokes native code exactly once", numeric_calls, 100004u);
+	v8pp::cleanup(isolate);
+	context.value("add", v8pp::wrap_fast_function<&counter::add>(isolate, "add"));
+	check("a saved numeric call cannot resume on a replacement registration", run_script<bool>(context, R"(
+		(() => {
+			for (const call of [() => increment(1), () => savedAdd(1, "x"), () => savedAdd(1, 2, 3)]) {
+				try { call(); return false; } catch (e) {
+					if (!(e instanceof Error) || e.message !== "native binding has been retired") return false;
+				}
+			}
+			return add(40, 2) === 42;
+		})()
+	)"));
+	check_eq("retired entries skipped native work", numeric_calls, 100005u);
+}
+
+} // namespace
+
 void test_fast_api()
 {
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+	test_numeric_registration();
+#endif
+	test_numeric_callbacks();
+
 	auto context = make_test_context();
 	v8::Isolate* isolate = context.isolate();
 	v8::HandleScope scope(isolate);

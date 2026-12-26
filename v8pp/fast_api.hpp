@@ -10,11 +10,25 @@
 #if V8_MAJOR_VERSION >= 10 && __has_include(<v8-fast-api-calls.h>)
 #include <v8-fast-api-calls.h>
 #define V8PP_HAS_FAST_API_HEADER 1
+#if (V8_MAJOR_VERSION > 12 || (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION >= 9)) && defined(V8_TARGET_ARCH_X64) && \
+	defined(V8_HOST_ARCH_X64) && defined(V8_TARGET_ARCH_64_BIT) && !defined(V8_ENABLE_DIRECT_HANDLE)
+#define V8PP_HAS_FAST_NUMERIC_CALLS 1
+#endif
 #endif
 
 namespace v8pp {
 
 namespace detail {
+
+template<typename T>
+inline constexpr bool is_fast_integer = std::is_same_v<T, int32_t> || std::is_same_v<T, uint32_t>;
+
+template<typename F>
+inline constexpr bool is_fast_numeric_function = false;
+
+template<typename R, typename... Args>
+inline constexpr bool is_fast_numeric_function<R (*)(Args...) noexcept> =
+	is_fast_integer<R> && (sizeof...(Args) == 1 || sizeof...(Args) == 2) && (is_fast_integer<Args> && ...);
 
 /// Check if T is a supported Fast API return type
 /// V8 10.x supports: void, bool, int32_t, uint32_t, float, double

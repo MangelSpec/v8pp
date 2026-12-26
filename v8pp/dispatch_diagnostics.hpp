@@ -16,6 +16,9 @@ struct dispatch_counts
 	std::uint64_t string_conversions = 0;
 	std::uint64_t checked_member_entries = 0;
 	std::uint64_t optimized_member_entries = 0;
+	std::uint64_t checked_numeric_entries = 0;
+	std::uint64_t optimized_numeric_entries = 0;
+	std::uint64_t numeric_retries = 0;
 };
 
 #if V8PP_ENABLE_DISPATCH_DIAGNOSTICS
