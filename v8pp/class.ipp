@@ -908,7 +908,7 @@ V8PP_IMPL void classes::reserve_receivers(size_t extra)
 	// of the occupied slots are tombstones. Slot numbers are one-based.
 	auto const count = receiver_count_ + extra;
 	auto const capacity = std::bit_ceil(std::max<size_t>({ 16, count * 2, receiver_count_ * 3 }));
-	if (capacity > std::numeric_limits<uint32_t>::max())
+	if (capacity > (std::numeric_limits<uint32_t>::max)())
 	{
 		throw std::length_error("too many fast member receivers");
 	}
