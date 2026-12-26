@@ -1,3 +1,6 @@
+#include <concepts>
+#include <memory>
+
 #include "v8pp/class.hpp"
 #include "v8pp/context.hpp"
 #include "v8pp/fast_api.hpp"
@@ -72,6 +75,19 @@ static_assert(!can_wrap_numeric<&fast_add>);
 static_assert(!can_wrap_numeric<&fast_negate>);
 
 #ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+struct hook_scope
+{
+	hook_scope(v8::Isolate* isolate, v8::BeforeCallEnteredCallback hook) : isolate(isolate), hook(hook)
+	{
+		isolate->AddBeforeCallEnteredCallback(hook);
+	}
+	~hook_scope() { isolate->RemoveBeforeCallEnteredCallback(hook); }
+	hook_scope(hook_scope const&) = delete;
+	hook_scope& operator=(hook_scope const&) = delete;
+	v8::Isolate* isolate;
+	v8::BeforeCallEnteredCallback hook;
+};
+
 void test_numeric_registration()
 {
 	bool ran = false;
@@ -80,18 +96,6 @@ void test_numeric_registration()
 	v8::HandleScope scope(isolate);
 	auto install = [isolate](std::string_view name, v8::BeforeCallEnteredCallback hook)
 	{
-		struct hook_scope
-		{
-			hook_scope(v8::Isolate* isolate, v8::BeforeCallEnteredCallback hook) : isolate(isolate), hook(hook)
-			{
-				isolate->AddBeforeCallEnteredCallback(hook);
-			}
-			~hook_scope() { isolate->RemoveBeforeCallEnteredCallback(hook); }
-			hook_scope(hook_scope const&) = delete;
-			hook_scope& operator=(hook_scope const&) = delete;
-			v8::Isolate* isolate;
-			v8::BeforeCallEnteredCallback hook;
-		};
 		hook_scope guard{ isolate, hook };
 		return v8pp::wrap_fast_function<&numeric_identity>(isolate, name);
 	};
@@ -192,14 +196,226 @@ void test_numeric_callbacks()
 	check_eq("retired entries skipped native work", numeric_calls, 100005u);
 }
 
+struct Meter
+{
+	int32_t reading = 7;
+	mutable unsigned calls = 0;
+	int32_t read() const noexcept
+	{
+		++calls;
+		return reading;
+	}
+	uint32_t bits() const noexcept { return static_cast<uint32_t>(read()); }
+	int32_t mutating() noexcept { return ++reading; }
+	int32_t throwing() const { return reading; }
+	int32_t offset(int32_t n) const noexcept { return reading + n; }
+	double fraction() const noexcept { return reading / 2.0; }
+};
+
+template<auto Member>
+concept accepts_meter_member = requires(v8pp::class_<Meter>& binding) { binding.fast_method<Member>("read"); } ||
+	requires(v8pp::class_<Meter>& binding) { binding.fast_property<Member>("value"); };
+
+static_assert(!accepts_meter_member<&Meter::mutating>);
+static_assert(!accepts_meter_member<&Meter::throwing>);
+static_assert(!accepts_meter_member<&Meter::offset>);
+static_assert(!accepts_meter_member<&Meter::fraction>);
+static_assert(!accepts_meter_member<&numeric_identity>);
+
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+void test_member_registration()
+{
+	bool ran = false;
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	v8pp::class_<Meter> binding(isolate);
+	binding.ctor<>();
+	context.class_("Meter", binding);
+	isolate->EnqueueMicrotask([](void* data) { *static_cast<bool*>(data) = true; }, &ran);
+	binding.fast_property<&Meter::bits>("value");
+	bool const early = ran;
+	isolate->PerformMicrotaskCheckpoint();
+	check("member installation preserves the host microtask checkpoint", !early && ran);
+	{
+		hook_scope hook{ isolate, [](v8::Isolate* current)
+			{
+				v8pp::cleanup(current);
+			} };
+		check_ex<std::runtime_error>(
+			"retirement during adapter creation stops registration", [&binding] { binding.fast_method<&Meter::read>("read"); });
+	}
+	check("retirement leaves no new method on the old prototype", run_script<bool>(context, "!('read' in Meter.prototype)"));
+}
+#endif
+
+template<typename Traits>
+void test_fast_members()
+{
+	struct Prefix
+	{
+		int32_t unrelated = 900;
+	};
+	struct Derived
+		: Prefix
+		, Meter
+	{
+	};
+	using Binding = v8pp::class_<Meter, Traits>;
+	auto install = [](Binding& binding)
+	{
+		binding.template fast_method<&Meter::read>("read");
+		binding.template fast_property<&Meter::bits>("value");
+	};
+	auto native = std::make_shared<Meter>();
+	std::weak_ptr<Meter> const lifetime = native;
+	typename Binding::object_pointer_type ptr;
+	if constexpr (std::same_as<Traits, v8pp::raw_ptr_traits>)
+	{
+		ptr = native.get();
+	}
+	else
+	{
+		ptr = native;
+	}
+	bool drained = false;
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	Binding binding(isolate);
+	binding.template ctor<int32_t>();
+	v8pp::class_<Derived, Traits> derived(isolate);
+	derived.template ctor<>().template inherit<Meter>();
+	context.class_("Meter", binding);
+	context.class_("Derived", derived);
+	auto item = Binding::reference_external(isolate, ptr);
+	context.value("item", item);
+	install(binding);
+#if V8PP_ENABLE_DISPATCH_DIAGNOSTICS
+	v8pp::detail::reset_dispatch_counts();
+#endif
+	check_eq("warmed member calls read the native receiver", run_script<int>(context, R"(
+		const read = Meter.prototype.read;
+		const field = Object.getOwnPropertyDescriptor(Meter.prototype, "value");
+		function sample(m) { return m.read() + m.value; }
+		let total = 0;
+		for (let i = 0; i < 50000; ++i) total += sample(item);
+		total
+	)"),
+		700000);
+#if V8PP_ENABLE_DISPATCH_DIAGNOSTICS
+	auto const warm = v8pp::detail::read_dispatch_counts();
+	check_eq("each read chose one member entry", warm.checked_member_entries + warm.optimized_member_entries, 100000u);
+#endif
+	native->reading = -1;
+	v8pp::detail::defer_native_destruction(isolate, [&drained] { drained = true; });
+	check_eq("pending work preserves the signed result", run_script<int>(context, "item.read()"), -1);
+	check("pending cleanup drains and calls the member exactly once", drained && native->calls == 100001u);
+#if V8PP_ENABLE_DISPATCH_DIAGNOSTICS
+	auto const after = v8pp::detail::read_dispatch_counts();
+	check_eq("pending work uses checked dispatch", after.checked_member_entries, warm.checked_member_entries + 1);
+	check("pending work retries at most once", after.member_retries - warm.member_retries <= 1);
+#endif
+	check("read-only getter stays live and preserves unsigned results", run_script<bool>(context, R"(
+		function rejects(call) {
+			try { call(); } catch (e) { return e instanceof Error; }
+			return false;
+		}
+		item.value === 4294967295 && field.enumerable && !field.configurable && field.set === undefined &&
+			rejects(() => { "use strict"; item.value = 3; })
+	)"));
+
+	auto foreign = v8::ObjectTemplate::New(isolate);
+	foreign->SetInternalFieldCount(2);
+	v8::Local<v8::Object> unrelated;
+	check("create a foreign wrapper", foreign->NewInstance(context.impl()).ToLocal(&unrelated));
+	unrelated->SetInternalField(0, v8::Integer::New(isolate, 1));
+	context.value("foreign", unrelated);
+	check("invalid calls never dispatch to a member", run_script<bool>(context, R"(
+		Object.setPrototypeOf(foreign, item);
+		[read, field.get].every(fn => rejects(() => Reflect.construct(Object, [], fn)) && rejects(() => fn.call(item, 1)) &&
+			[{}, foreign, new Proxy(item, {})].every(other => rejects(() => fn.call(other))))
+	)"));
+	check_eq("invalid calls leave the native counter untouched", native->calls, 100002u);
+	check("methods and getters adjust secondary bases and accept delegates", run_script<bool>(context, R"(
+		sample(new Derived()) === 14 && sample(Object.create(item)) === 4294967294
+	)"));
+
+	v8::Global<v8::Object> abandoned;
+	{
+		v8::HandleScope batch_scope(isolate);
+		auto transient = Binding::create_object(isolate);
+		auto owner = Binding::unwrap_object(isolate, transient);
+		abandoned.Reset(isolate, Binding::find_object(isolate, owner));
+		check("native lookup returns the same live wrapper", abandoned == transient);
+		abandoned.SetWeak();
+		check("a saved method reads distinct receivers after registry growth", run_script<bool>(context, R"(
+			function savedRead(m) { return read.call(m); }
+			const survivors = [];
+			(() => {
+				const batch = Array.from({ length: 256 }, (_, i) => new Meter(i));
+				for (let i = 0; i < 16384; ++i) {
+					const index = i % batch.length;
+					if (savedRead(batch[index]) !== index) return false;
+				}
+				for (let i = 0; i < batch.length; i += 16) survivors.push(batch[i]);
+				return true;
+			})()
+		)"));
+	}
+	isolate->RequestGarbageCollectionForTesting(v8::Isolate::GarbageCollectionType::kFullGarbageCollection);
+	check("fast registration does not keep abandoned wrappers alive", abandoned.IsEmpty());
+	check("lookup preserves the wrapper created before fast registration", Binding::find_object(isolate, ptr) == item);
+	check("collection preserves live receivers and their values", run_script<bool>(context, R"(
+		savedRead(item) === -1 && survivors.every((m, i) => savedRead(m) === i * 16 && m.value === i * 16)
+	)"));
+
+	Binding::unreference_external(isolate, ptr);
+	auto live = Binding::reference_external(isolate, ptr);
+	check("lookup follows the replacement at the same address", Binding::find_object(isolate, ptr) == live);
+	context.value("live", live);
+	ptr = {};
+	if constexpr (std::same_as<Traits, v8pp::shared_ptr_traits>)
+	{
+		native.reset();
+	}
+	check("the new wrapper still has an owner", !lifetime.expired());
+	check("rewrapping a native address never revives the old receiver", run_script<bool>(context, R"(
+		const replaced = rejects(() => savedRead(item)) && savedRead(live) === -1;
+		Object.setPrototypeOf(item, live);
+		replaced && rejects(() => item.read()) && rejects(() => item.value) && sample(live) === 4294967294
+	)"));
+	Binding::destroy(isolate);
+	check("only the shared wrapper released its last owner", lifetime.expired() == std::same_as<Traits, v8pp::shared_ptr_traits>);
+	Binding rebound(isolate);
+	rebound.template ctor<>();
+	context.class_("Rebound", rebound);
+	auto current = isolate->GetCurrentContext();
+	bool const allowed = current->IsCodeGenerationFromStringsAllowed();
+	current->AllowCodeGenerationFromStrings(false);
+	install(rebound);
+	current->AllowCodeGenerationFromStrings(allowed);
+	check("members registered without code generation reject stale callbacks and receivers", run_script<bool>(context, R"(
+		const fresh = new Rebound();
+		rejects(() => savedRead(fresh)) && rejects(() => field.get.call(fresh)) &&
+			rejects(() => fresh.read.call(live)) && sample(fresh) === 14
+	)"));
+	v8pp::cleanup(isolate);
+	check(
+		"isolate cleanup revokes checked members", run_script<bool>(context, "rejects(() => fresh.read()) && rejects(() => fresh.value)"));
+}
+
 } // namespace
 
 void test_fast_api()
 {
 #ifdef V8PP_HAS_FAST_NUMERIC_CALLS
 	test_numeric_registration();
+	test_member_registration();
 #endif
 	test_numeric_callbacks();
+	test_fast_members<v8pp::raw_ptr_traits>();
+	test_fast_members<v8pp::shared_ptr_traits>();
 
 	auto context = make_test_context();
 	v8::Isolate* isolate = context.isolate();

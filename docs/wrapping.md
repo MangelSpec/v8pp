@@ -249,6 +249,57 @@ the selected traits. Factories also accept [defaults](#overloads-and-defaults).
 These callbacks still validate the receiver and check for revocation.
 The [numeric fast-call API](#opting-in-to-numeric-fast-calls) is separate.
 
+### Fast integer methods and getters
+
+Use `fast_method` or `fast_property` for a frequently read, live integer.
+The member must take no arguments, be declared `const noexcept` on the
+registered class and return `int32_t` or `uint32_t`. Both built-in pointer
+traits are supported. Both dispatch paths return a JavaScript number directly,
+bypassing custom result converters.
+
+```cpp
+struct Counter
+{
+    int32_t count = 0;
+    int32_t read() const noexcept { return count; }
+};
+
+v8pp::class_<Counter> counter(ctx.isolate());
+counter.ctor<>();
+ctx.class_("Counter", counter);
+counter.fast_method<&Counter::read>("read")
+       .fast_property<&Counter::read>("value");
+```
+
+Finish template setup, including inheritance and ordinary properties, before
+installing fast members. They go on the current context's prototype. Install
+them in each context that needs them, before handing the constructor to scripts.
+`c.read()` and the read-only getter `c.value` each call the C++ member once.
+
+**The entire read must stay out of V8.** This includes indirect calls, cleanup
+and destructors. Use an ordinary binding for a read that may run JavaScript,
+allocate on the JS heap, throw or retire a wrapper. The same
+[platform and registration constraints](#opting-in-to-numeric-fast-calls)
+apply. Delegated receivers and pending native cleanup use checked dispatch.
+Build v8pp, the host and plugins with the same V8 headers, including the
+availability of `v8-fast-api-calls.h`. Prefer ordinary bindings when the host
+disables JIT compilation.
+
+[Managed wrappers](config.md#managed-wrappers) use V8's tagged registration
+directly. The portable backend indexes the existing weak handles for the
+class and its derivatives when it installs a fast adapter. An identity hash
+selects candidates. The exact live wrapper determines the receiver. The
+first native `find_object` for an indexed wrapper also caches a weak handle
+in the native lookup table. This costs native memory and extra work when
+wrapping objects or returning them to JavaScript. [Compare the first pass
+and repeated reads](cpp-style.md#review-and-performance-checks) with
+`v8pp_bench --member-scale` before opting in.
+
+v8pp never caches the getter's result. If the wrapper holds an ID for an
+independently owned resource, resolve or pin it under the host's lifetime
+rules. When several fields should describe the same instant, an ordinary
+method can resolve the ID once and return a copy, such as a `std::array`.
+
 ### Native object ownership
 
 Register the class before wrapping an object. Choose the operation based

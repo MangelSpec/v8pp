@@ -30,6 +30,12 @@ template<typename R, typename... Args>
 inline constexpr bool is_fast_numeric_function<R (*)(Args...) noexcept> =
 	is_fast_integer<R> && (sizeof...(Args) == 1 || sizeof...(Args) == 2) && (is_fast_integer<Args> && ...);
 
+template<typename T, typename Signature>
+inline constexpr bool is_fast_reader = false;
+
+template<typename T, typename R>
+inline constexpr bool is_fast_reader<T, R (T::*)() const noexcept> = is_fast_integer<R>;
+
 /// Check if T is a supported Fast API return type
 /// V8 10.x supports: void, bool, int32_t, uint32_t, float, double
 template<typename T>
