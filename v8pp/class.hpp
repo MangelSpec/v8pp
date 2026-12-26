@@ -219,7 +219,13 @@ public:
 	Result unwrap_custom(v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper, external_data::pin const* callback);
 
 	using snapshot_getter = std::function<v8::Local<v8::Value>(v8::Isolate*, pointer_type, snapshot_scope const&)>;
-	std::unordered_map<std::string, snapshot_getter> const_properties;
+	struct snapshot_property
+	{
+		std::string name;
+		snapshot_getter get;
+		v8::Global<v8::String> key;
+	};
+	std::vector<std::unique_ptr<snapshot_property>> const_properties;
 
 private:
 	struct external_replacement;
@@ -1124,43 +1130,48 @@ public:
 		detail::native_dispatch_scope dispatch(iso);
 		auto registry = class_info_.shared_from_this();
 		detail::rethrow_scope registration_errors(iso);
-		// Copying a getter can change its source name or retire the registration.
-		std::string key(name);
-		typename object_registry::snapshot_getter snapshot{ [get = std::forward<GetFunction>(get)](v8::Isolate* isolate, pointer_type obj,
-																detail::snapshot_scope const& scope) -> v8::Local<v8::Value>
+		// Finish copying and moving the getter before checking for retirement or duplicates.
+		auto property = std::make_unique<typename object_registry::snapshot_property>();
+		property->name = name;
+		property->get = [get = std::forward<GetFunction>(get)](
+							v8::Isolate* isolate, pointer_type obj, detail::snapshot_scope const& scope) -> v8::Local<v8::Value>
+		{
+			detail::rethrow_scope errors(isolate);
+			auto typed_obj = Traits::template static_pointer_cast<T>(std::move(obj));
+			if (errors.caught.HasCaught() || !typed_obj || !scope.live())
 			{
-				detail::rethrow_scope errors(isolate);
-				auto typed_obj = Traits::template static_pointer_cast<T>(std::move(obj));
-				if (errors.caught.HasCaught() || !typed_obj || !scope.live())
+				return {};
+			}
+			auto convert_result = [isolate, &errors, &scope](auto&& value) -> v8::Local<v8::Value>
+			{
+				if (errors.caught.HasCaught() || !scope.live())
 				{
 					return {};
 				}
-				auto convert_result = [isolate, &errors, &scope](auto&& value) -> v8::Local<v8::Value>
-				{
-					if (errors.caught.HasCaught() || !scope.live())
-					{
-						return {};
-					}
-					return to_v8(isolate, std::forward<decltype(value)>(value));
-				};
-				v8::Local<v8::Value> result;
-				if constexpr (std::is_member_pointer_v<Getter>)
-				{
-					result = convert_result(std::invoke(get, *typed_obj));
-				}
-				else
-				{
-					// Implicit argument temporaries must survive until conversion is finished.
-					result = convert_result(get(*typed_obj));
-				}
-				// Argument and result destructors can raise an exception or retire a class.
-				return errors.caught.HasCaught() || !scope.live() ? v8::Local<v8::Value>{} : result;
-			} };
+				return to_v8(isolate, std::forward<decltype(value)>(value));
+			};
+			v8::Local<v8::Value> result;
+			if constexpr (std::is_member_pointer_v<Getter>)
+			{
+				result = convert_result(std::invoke(get, *typed_obj));
+			}
+			else
+			{
+				// Implicit argument temporaries must survive until conversion is finished.
+				result = convert_result(get(*typed_obj));
+			}
+			// Argument and result destructors can raise an exception or retire a class.
+			return errors.caught.HasCaught() || !scope.live() ? v8::Local<v8::Value>{} : result;
+		};
 		if (registration_errors.caught.HasCaught() || registry->retired)
 		{
 			throw std::runtime_error("native class changed during snapshot registration");
 		}
-		class_info_.const_properties.emplace(std::move(key), std::move(snapshot));
+		auto& properties = class_info_.const_properties;
+		if (std::ranges::find(properties, property->name, &object_registry::snapshot_property::name) == properties.end())
+		{
+			properties.push_back(std::move(property));
+		}
 		return *this;
 	}
 

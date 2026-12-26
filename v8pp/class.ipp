@@ -338,30 +338,25 @@ V8PP_IMPL bool object_registry<Traits>::apply_const_properties(
 		}
 	}
 
-	auto define = [&](auto const& property)
+	// A getter may append a property and reallocate the vector. The pointed-to
+	// entries stay put and the new getter starts with the next wrapper.
+	for (size_t index = 0, count = const_properties.size(); index < count; ++index)
 	{
-		auto const& [name, get] = property;
-		auto value = get(isolate_, ext, scope);
-		return scope.live() && !value.IsEmpty() &&
-			obj->DefineOwnProperty(isolate_->GetCurrentContext(), v8pp::to_v8_name(isolate_, name), value,
-				   v8::PropertyAttribute(v8::ReadOnly | v8::DontDelete))
-				.FromMaybe(false) &&
-			scope.live();
-	};
-	if (const_properties.size() == 1)
-	{
-		return define(*const_properties.begin());
-	}
-	// A getter can add a property. Rehash preserves references but invalidates iterators.
-	std::vector<typename decltype(const_properties)::value_type const*> properties;
-	properties.reserve(const_properties.size());
-	for (auto const& property : const_properties)
-	{
-		properties.push_back(&property);
-	}
-	for (auto const* property : properties)
-	{
-		if (!define(*property))
+		auto& property = *const_properties[index];
+		auto value = property.get(isolate_, ext, scope);
+		if (!scope.live() || value.IsEmpty())
+		{
+			return false;
+		}
+		auto key = property.key.Get(isolate_);
+		if (key.IsEmpty())
+		{
+			key = v8pp::to_v8_name(isolate_, property.name);
+			property.key.Reset(isolate_, key);
+		}
+		if (!obj->DefineOwnProperty(isolate_->GetCurrentContext(), key, value, v8::PropertyAttribute(v8::ReadOnly | v8::DontDelete))
+				.FromMaybe(false) ||
+			!scope.live())
 		{
 			return false;
 		}
