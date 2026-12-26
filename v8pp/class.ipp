@@ -801,9 +801,9 @@ V8PP_IMPL void* object_registry<Traits>::borrow_receiver(v8::Local<v8::Value> va
 }
 
 #ifdef V8PP_HAS_FAST_NUMERIC_CALLS
-V8PP_IMPL v8::Local<v8::Function> member_callbacks::make_adapter(v8::Local<v8::Context> context, v8::Local<v8::Value> data) const
+V8PP_IMPL v8::Local<v8::Function> member_callbacks::make_adapter(
+	v8::Isolate* isolate, v8::Local<v8::Context> context, v8::Local<v8::Value> data) const
 {
-	auto* isolate = context->GetIsolate();
 	auto tmpl = v8::FunctionTemplate::New(
 		isolate, explicit_receiver, data, {}, 0, v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect, optimized);
 	auto invoke = checked_local(tmpl->GetFunction(context));
@@ -854,7 +854,7 @@ V8PP_IMPL void object_registry<Traits>::install_reader(std::string_view name, bo
 	bool const use_adapter = context->IsCodeGenerationFromStringsAllowed();
 	if (use_adapter)
 	{
-		reader = entries.make_adapter(context, data);
+		reader = entries.make_adapter(iso, context, data);
 	}
 	else
 #endif
