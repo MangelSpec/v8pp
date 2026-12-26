@@ -12,6 +12,18 @@ set(V8PP_ISOLATE_DATA_SLOT 0 CACHE STRING "Isolate data slot for v8pp shared dat
 set(V8PP_MANAGED_WRAPPERS_DATA_SLOT 1 CACHE STRING "Isolate data slot reserved by v8pp managed isolates")
 set(V8PP_PLUGIN_INIT_PROC_NAME "v8pp_module_init" CACHE STRING "v8pp plugin initialization procedure name")
 
+# Keep generated slot literals valid in both CMake and Visual Studio builds.
+# The headers check their upper bounds against the selected V8 SDK.
+if(NOT V8PP_ISOLATE_DATA_SLOT MATCHES "^(0|[1-9][0-9]*)$")
+	message(FATAL_ERROR "V8PP_ISOLATE_DATA_SLOT must be a non-negative decimal integer without leading zeros.")
+endif()
+if(V8PP_ENABLE_MANAGED_WRAPPERS)
+	if(NOT V8PP_MANAGED_WRAPPERS_DATA_SLOT MATCHES "^(0|[1-9][0-9]*)$"
+		OR V8PP_MANAGED_WRAPPERS_DATA_SLOT STREQUAL V8PP_ISOLATE_DATA_SLOT)
+		message(FATAL_ERROR "V8PP_MANAGED_WRAPPERS_DATA_SLOT must be a non-negative decimal integer without leading zeros, distinct from V8PP_ISOLATE_DATA_SLOT.")
+	endif()
+endif()
+
 if(CMAKE_SCRIPT_MODE_FILE)
 	if(WIN32)
 		set(V8PP_PLUGIN_SUFFIX ".dll")
