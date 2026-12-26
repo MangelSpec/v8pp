@@ -17,6 +17,10 @@ class context;
 
 namespace v8pp::detail {
 
+// GetNumberOfDataSlots() is not constexpr in the supported V8 SDKs.
+static_assert(V8PP_ISOLATE_DATA_SLOT >= 0 && V8PP_ISOLATE_DATA_SLOT < v8::internal::Internals::kNumIsolateDataSlots,
+	"V8PP_ISOLATE_DATA_SLOT must name an available V8 isolate data slot.");
+
 struct callback_group;
 
 // A callback record supplies its own queue link. Retiring one from a

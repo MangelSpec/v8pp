@@ -3,6 +3,7 @@
 #include "v8pp/config.hpp"
 
 #if V8PP_ENABLE_MANAGED_WRAPPERS
+#include <v8-internal.h>
 #include <v8-sandbox.h>
 #include <v8-version.h>
 
@@ -24,6 +25,9 @@ class Isolate;
 namespace v8pp::detail {
 
 #if V8PP_ENABLE_MANAGED_WRAPPERS
+// GetNumberOfDataSlots() is not constexpr in the pinned V8 SDK.
+static_assert(V8PP_MANAGED_WRAPPERS_DATA_SLOT >= 0 && V8PP_MANAGED_WRAPPERS_DATA_SLOT < v8::internal::Internals::kNumIsolateDataSlots,
+	"V8PP_MANAGED_WRAPPERS_DATA_SLOT must name an available V8 isolate data slot.");
 static_assert(V8PP_MANAGED_WRAPPERS_DATA_SLOT != V8PP_ISOLATE_DATA_SLOT);
 
 // Creation of a managed v8pp isolate reserves this tag for its wrapper cells.
