@@ -94,6 +94,7 @@ clang-tidy -p out/release test/test_class.cpp
 cmake --build out/release --target v8pp_header_checks v8pp_test v8pp_bench
 ctest --test-dir out/release --output-on-failure --no-tests=error
 out/release/v8pp_bench --property-scale 10000 mixed shuffled fast-member
+out/release/v8pp_bench --binding-scale 10000 mixed shuffled value shared getter
 ```
 
 Use a current clang-tidy. Check its compile arguments before interpreting diagnostics.
@@ -107,3 +108,11 @@ warm up the code, compare repeated medians and verify checksums. Cover ordinary 
 registrations, inherited receivers, child wrappers and both population sizes. Inspect
 dispatch counters separately with `V8PP_ENABLE_DISPATCH_DIAGNOSTICS=ON`. Investigate
 repeatable slowdowns before accepting a change. Keep counters off for timings.
+
+Use `--binding-scale` to compare `var`, `getter`, `fast` and `snapshot` on the same
+population. Choose `value` or `label` and `raw` or `shared`. The CSV separates the first
+pass from warmed reads. `wrap_ms` includes native construction and filling the JavaScript
+array. `heap_delta_bytes` measures the change in live V8 heap size after collection and
+excludes native storage. To estimate when a snapshot pays for itself, divide the extra
+wrapping time per object by the time saved per read, using the same units. Check that
+[snapshot semantics](wrapping.md) suit the property before switching.
