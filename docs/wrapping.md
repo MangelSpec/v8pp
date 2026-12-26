@@ -128,6 +128,10 @@ It appears in `Object.keys(instance)`. An object stored as the value can still
 change. Aliases of the same wrapper share the snapshot. Wrapping the native
 object again after retirement takes a fresh snapshot.
 
+Within each class, snapshots are evaluated in registration order. Registering
+the same name twice keeps the first getter. A getter that registers another
+snapshot on its class adds it to subsequent wrappers.
+
 Live member access requires a valid native receiver. For an object borrowed
 with `reference_external`, call `unreference_external` before destroying it.
 A retained wrapper still holds its snapshots after retirement.

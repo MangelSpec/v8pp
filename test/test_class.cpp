@@ -617,6 +617,21 @@ void test_instance_snapshots()
 		run_script<bool>(context, R"(fresh !== first && fresh.label === "Updated" && first.label === "First")"));
 	check_eq("the new wrapper evaluates its getter once", record->evaluations, 2);
 	Binding::unreference_external(isolate, ptr);
+
+	binding
+		.const_property("register",
+			[&binding](Record const&)
+			{
+				binding.const_property("later", &Record::label);
+				return 1;
+			})
+		.const_property("register", [](Record const&) { return 2; });
+	context.value("before", Binding::create_object(isolate, "three", "Third"));
+	context.value("after", Binding::create_object(isolate, "four", "Fourth"));
+	check("a snapshot getter can append a property for subsequent wrappers", run_script<bool>(context, R"(
+		Object.keys(before).join() === "code,label,register" && before.register === 1 &&
+		Object.keys(after).join() === "code,label,register,later" && after.later === "Fourth"
+	)"));
 }
 
 template<typename Traits>
