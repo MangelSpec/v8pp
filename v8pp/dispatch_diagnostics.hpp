@@ -22,22 +22,35 @@ struct dispatch_counts
 };
 
 #if V8PP_ENABLE_DISPATCH_DIAGNOSTICS
-inline thread_local dispatch_counts current_dispatch_counts;
+// In a shared build the library and its callers must increment the same counters.
+#if V8PP_HEADER_ONLY
+// Exporting GNU-unique TLS can prevent the loader from unloading a plugin.
+#if defined(__ELF__) && defined(__GNUC__)
+[[gnu::visibility("hidden")]]
+#endif
+inline dispatch_counts& current_dispatch_counts() noexcept
+{
+	static thread_local dispatch_counts counts;
+	return counts;
+}
+#else
+dispatch_counts& current_dispatch_counts() noexcept;
+#endif
 
 inline void reset_dispatch_counts() noexcept
 {
-	current_dispatch_counts = {};
+	current_dispatch_counts() = {};
 }
 inline dispatch_counts read_dispatch_counts() noexcept
 {
-	return current_dispatch_counts;
+	return current_dispatch_counts();
 }
 #endif
 
 inline void count_dispatch(std::uint64_t dispatch_counts::* counter) noexcept
 {
 #if V8PP_ENABLE_DISPATCH_DIAGNOSTICS
-	++(current_dispatch_counts.*counter);
+	++(current_dispatch_counts().*counter);
 #else
 	(void)counter;
 #endif
