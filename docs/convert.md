@@ -107,6 +107,33 @@ auto arr2 = v8pp::from_v8<std::array<int, 3>>(isolate, v8_arr2);
 The library allows conversion between `std::vector<T>` and `v8::Array` if
 type `T` is convertible.
 
+Use `v8pp::to_array` to project a range into a fresh array of existing
+JavaScript values. For example, a reset persistent handle produces an
+empty local and is skipped. The other objects retain their identity and order.
+
+```c++
+v8::Local<v8::Array> collect_objects(v8::Isolate* isolate,
+    std::vector<v8::Global<v8::Object>> const& objects)
+{
+    return v8pp::to_array(isolate, objects, [isolate](auto const& object) {
+        return v8pp::to_local(isolate, object);
+    });
+}
+```
+
+Return a `v8::Local<T>` where `T` is `v8::Value` or a subclass. JavaScript
+`undefined` and `null` are ordinary elements. An empty handle skips an item.
+Keep the range valid throughout the call, including during nested JavaScript
+calls. A sized input longer than `UINT32_MAX` is rejected before mapping.
+
+If JavaScript throws, `to_array` stops, returns an empty array handle and
+propagates the exception. A C++ exception unwinds normally. Prefer calling
+JavaScript from the mapper. With a lazy range, `to_array` can check for
+exceptions only between iterator operations. A filter may call its predicate
+several times during one increment. If the predicate calls JavaScript, it
+must stop the search on failure. Returning `false` can resume the search
+while an exception is pending.
+
 The similar is for `std::map<Key, Type>` and `v8::Object` for `Key` and
 `Value` types.
 

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <memory>
@@ -177,7 +178,27 @@ public:
 
 	[[nodiscard]] bool failed() const { return errors_.caught.HasCaught(); }
 
-	// Defer allocation until the output exceeds the stack buffer.
+	template<typename Member, typename Owner, typename Item>
+	v8::Local<v8::Value> map_member(Member Owner::* member, Item&& item) const
+	{
+		using type = std::remove_cvref_t<Item>;
+		if constexpr (std::same_as<Owner, type> || std::is_base_of_v<Owner, type> || std::is_reference_v<std::unwrap_reference_t<type>>)
+		{
+			return std::invoke(member, std::forward<Item>(item));
+		}
+		else
+		{
+			// A proxy can produce a temporary owner. Keep it through the handle copy.
+			decltype(auto) owner = *std::forward<Item>(item);
+			if (failed())
+			{
+				return {};
+			}
+			return std::invoke(member, std::forward<decltype(owner)>(owner));
+		}
+	}
+
+	// Defer allocation until the output exceeds the stack buffer, including when mapping skips items.
 	void reserve_hint(std::size_t count) noexcept
 	{
 		if (count > elements_.size())
@@ -365,6 +386,12 @@ v8::Local<v8::Array> container_to_array(v8::Isolate* isolate, Container const& v
 	}
 	return elements.finish();
 }
+
+template<typename T>
+inline constexpr bool is_local_value = false;
+
+template<std::derived_from<v8::Value> T>
+inline constexpr bool is_local_value<v8::Local<T>> = true;
 
 // V8 treats a negative length as a request to read a null-terminated string.
 [[nodiscard]] inline int checked_string_length(std::size_t length)
@@ -1948,6 +1975,55 @@ template<typename T>
 auto to_v8(v8::Isolate* isolate, T const& value)
 {
 	return convert<T>::to_v8(isolate, value);
+}
+
+/// Map to existing V8 values in order. An empty handle skips an item unless the mapper raised a JavaScript exception.
+template<std::ranges::input_range Range, typename Mapper>
+requires detail::is_local_value<std::remove_cvref_t<std::invoke_result_t<Mapper&, std::ranges::range_reference_t<Range>>>>
+[[nodiscard]] v8::Local<v8::Array> to_array(v8::Isolate* isolate, Range&& range, Mapper&& map)
+{
+	detail::array_builder result(isolate);
+	auto const project = [&map, &result](auto&& item) -> v8::Local<v8::Value>
+	{
+		if constexpr (std::is_member_pointer_v<std::remove_cvref_t<Mapper>>)
+		{
+			return result.map_member(map, std::forward<decltype(item)>(item));
+		}
+		else
+		{
+			// Copy a returned handle before implicit mapper arguments are destroyed.
+			return map(std::forward<decltype(item)>(item));
+		}
+	};
+	if constexpr (std::ranges::sized_range<Range>)
+	{
+		auto const size = std::ranges::size(range);
+		if (result.failed())
+		{
+			return {};
+		}
+		if (size > detail::array_builder::max_size)
+		{
+			throw std::length_error("Input range exceeds the mapping limit");
+		}
+		result.reserve_hint(static_cast<std::size_t>(size));
+		if constexpr (std::ranges::contiguous_range<Range>)
+		{
+			result.append_contiguous(std::ranges::data(range), static_cast<std::size_t>(size), project);
+			return result.finish();
+		}
+	}
+
+	{
+		auto current = std::ranges::begin(range);
+		if (result.failed())
+		{
+			return {};
+		}
+		auto const end = std::ranges::end(range);
+		result.append_iterators(current, end, project);
+	}
+	return result.finish();
 }
 
 template<typename Iterator>

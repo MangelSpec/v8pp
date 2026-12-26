@@ -3,15 +3,21 @@
 
 #include "test.hpp"
 
+#include <array>
 #include <sstream>
 #include <iterator>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <forward_list>
+#include <functional>
 #include <limits>
 #include <list>
 #include <map>
+#include <memory>
+#include <numeric>
+#include <ranges>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -1138,6 +1144,296 @@ void test_conversion_failures(v8pp::context& context)
 	)"));
 }
 
+template<typename T>
+concept maps_local_values =
+	requires(v8::Isolate* isolate, std::span<v8::Local<T>> values) { v8pp::to_array(isolate, values, std::identity{}); };
+
+static_assert(maps_local_values<v8::Object>);
+static_assert(!maps_local_values<v8::Context>);
+
+void test_to_array(v8pp::context& context)
+{
+	auto* isolate = context.isolate();
+	context.function("map_values",
+		[](v8::Isolate* iso, v8::Local<v8::Object> source, int on_error)
+		{
+			return v8pp::to_array(iso, std::array{ 0u, 1u, 2u, 3u },
+				[&](uint32_t index) -> v8::Local<v8::Value>
+				{
+					v8::Local<v8::Value> value;
+					if (!source->Get(iso->GetCurrentContext(), index).ToLocal(&value))
+					{
+						if (on_error == 1)
+						{
+							return source;
+						}
+						if (on_error == 2)
+						{
+							throw std::runtime_error("secondary failure");
+						}
+						return {};
+					}
+					return value->IsNull() ? v8::Local<v8::Value>{} : value;
+				});
+		});
+	check("mapping preserves identity and order, skips empty handles and creates fresh own elements", run_script<bool>(context, R"(
+		(() => {
+			const first = {}, last = {}, input = [first, null, undefined, last];
+			const oldLength = Array.prototype.length;
+			Object.defineProperty(Array.prototype, '0', {configurable: true, set() {throw 'inherited setter';}});
+			try {
+				const a = map_values(input, 0), b = map_values(input, 0);
+				return Array.isArray(a) && a !== b && a.length === 3 && a[0] === first && b[0] === first &&
+					1 in a && a[1] === undefined && a[2] === last && b[2] === last;
+			} finally { delete Array.prototype[0]; Array.prototype.length = oldLength; }
+		})()
+	)"));
+	check("a pending script exception stops mapping even with a nonempty result or a native throw", run_script<bool>(context, R"(
+		(() => {
+			const marker = {};
+			for (const onError of [0, 1, 2]) {
+				let visits = '';
+				const source = {
+					get 0() { visits += 'a'; return this; },
+					get 1() { visits += 'b'; throw marker; },
+					get 2() { visits += 'c'; return this; }
+				};
+				try { map_values(source, onError); return false; }
+				catch (error) { if (error !== marker || visits !== 'ab') return false; }
+			}
+			return true;
+		})()
+	)"));
+
+	context.value("map_stream_count", v8pp::to_v8(isolate, static_cast<unsigned>(v8pp::detail::array_builder::buffered_capacity + 4)));
+	context.function("map_boxed",
+		[isolate](unsigned count, v8::Local<v8::Object> marker)
+		{
+			std::vector<unsigned> indices(count);
+			std::iota(indices.begin(), indices.end(), 0u);
+			return v8pp::to_array(isolate, std::span<unsigned const>{ indices },
+				[isolate, count, marker](unsigned index) -> v8::Local<v8::Value>
+				{
+					if (index == 64 || index == 131 || index + 1 == count)
+					{
+						isolate->RequestGarbageCollectionForTesting(v8::Isolate::GarbageCollectionType::kFullGarbageCollection);
+					}
+					if (index == 127)
+					{
+						return {};
+					}
+					if (index + 1 == count)
+					{
+						return marker;
+					}
+					if (index < 132)
+					{
+						return v8::NumberObject::New(isolate, index);
+					}
+					return v8::Integer::New(isolate, static_cast<int>(index));
+				});
+		});
+	check("mapped objects survive collection across buffered and streamed own-property writes", run_script<bool>(context, R"(
+		(() => {
+			const oldLength = Array.prototype.length;
+			const firstStreamed = map_stream_count - 4;
+			for (const index of [128, firstStreamed]) {
+				Object.defineProperty(Array.prototype, index, {configurable: true, set() {throw 'inherited setter';}});
+			}
+			try {
+				for (const count of [132, map_stream_count]) {
+					const marker = {}, values = map_boxed(count, marker);
+					if (values.length !== count - 1 || values[values.length - 1] !== marker) return false;
+					for (let i = 0; i < values.length; ++i) {
+						const descriptor = Object.getOwnPropertyDescriptor(values, i);
+						if (!descriptor || !descriptor.writable || !descriptor.enumerable || !descriptor.configurable ||
+							(i + 1 < values.length && descriptor.value.valueOf() !== (i < 127 ? i : i + 1))) return false;
+					}
+				}
+				return true;
+			} finally {
+				delete Array.prototype[128];
+				delete Array.prototype[firstStreamed];
+				Array.prototype.length = oldLength;
+			}
+		})()
+	)"));
+
+	// Reading a transform or advancing a filter can enter JavaScript outside the mapper.
+	auto const object = context.run_script("({0: true, get 1() { throw this; }})");
+	check("lazy range source", !object.IsEmpty() && object->IsObject());
+	auto const source = object.As<v8::Object>();
+	int reads = 0;
+	auto const read = [&](uint32_t index)
+	{
+		++reads;
+		v8::Local<v8::Value> value;
+		if (!source->Get(isolate->GetCurrentContext(), index).ToLocal(&value))
+		{
+			return v8::Local<v8::Value>{};
+		}
+		return value;
+	};
+	auto const check_lazy = [&](auto&& range)
+	{
+		v8::TryCatch caught(isolate);
+		int mapped = 0;
+		reads = 0;
+		auto const result = v8pp::to_array(isolate, range,
+			[&](auto)
+			{
+				++mapped;
+				return source;
+			});
+		check_eq("a lazy search stops at a throwing getter", reads, 2);
+		check_eq("no mapping after a throwing getter in a lazy range", mapped, 1);
+		check("a lazy range error prevents array publication", result.IsEmpty() && caught.HasCaught() && caught.Exception() == source);
+	};
+	std::array const indices{ 0u, 1u, 2u };
+	check_lazy(indices | std::views::transform(read));
+	check_lazy(indices |
+		std::views::filter(
+			[&](uint32_t index)
+			{
+				auto const value = read(index);
+				// End the filter's search immediately so to_array can observe the pending exception.
+				return value.IsEmpty() || value->IsTrue();
+			}));
+	// A failure while advancing past the last item must also discard the partial result.
+	check_lazy(std::span{ indices }.first<2>() | std::views::filter([&](uint32_t index) { return !read(index).IsEmpty(); }));
+
+	// The range releases its read guard when the last copy of the sentinel goes away.
+	{
+		struct guarded_range
+		{
+			using cursor = std::forward_list<int>::const_iterator;
+			struct sentinel
+			{
+				cursor last;
+				std::shared_ptr<void> guard;
+				bool operator==(cursor const& it) const { return it == last; }
+			};
+			v8::Isolate* isolate;
+			v8::Local<v8::Object> error;
+			std::forward_list<int> values{ 1 };
+			cursor begin() const { return values.begin(); }
+			sentinel end() const
+			{
+				return { values.end(),
+					{ nullptr, [this](void*)
+						{
+							isolate->ThrowException(error);
+						} } };
+			}
+		};
+		v8::TryCatch caught(isolate);
+		int mapped = 0;
+		auto const result = v8pp::to_array(isolate, guarded_range{ isolate, source }, [&](int) { return v8pp::to_v8(isolate, ++mapped); });
+		check_eq("the range finishes mapping before releasing the guard", mapped, 1);
+		check("a sentinel cleanup failure discards the array", result.IsEmpty() && caught.HasCaught() && caught.Exception() == source);
+	}
+
+	std::forward_list<int> unsized(1025);
+	std::iota(unsized.begin(), unsized.end(), 0);
+	auto const filtered = v8pp::to_array(isolate, unsized,
+		[isolate](int n) -> v8::Local<v8::Value>
+		{
+			if (n % 2 != 0)
+			{
+				return {};
+			}
+			return v8pp::to_v8(isolate, n / 2);
+		});
+	std::vector<int> expected(513);
+	std::iota(expected.begin(), expected.end(), 0);
+	check_eq(
+		"unsized mapping preserves order and skips across buffer growth", v8pp::from_v8<std::vector<int>>(isolate, filtered), expected);
+
+	// Conversion to a mapper parameter may leave a temporary alive until the call's full expression ends.
+	struct mapper_input
+	{
+		v8::Isolate* isolate;
+		v8::Local<v8::Value> const& marker;
+	};
+	struct mapper_argument
+	{
+		mapper_input const& input;
+		mapper_argument(mapper_input const& value) : input(value) {}
+		~mapper_argument() { input.isolate->ThrowException(input.marker); }
+	};
+	v8::Local<v8::Value> const marker = source;
+	std::array const mapper_inputs{ mapper_input{ isolate, marker }, mapper_input{ isolate, marker } };
+	for (std::size_t count : { 1u, 2u })
+	{
+		v8::TryCatch caught(isolate);
+		int mapped = 0;
+		auto const result = v8pp::to_array(isolate, std::span{ mapper_inputs }.first(count),
+			[&](mapper_argument const&)
+			{
+				++mapped;
+				return marker;
+			});
+		check("a mapper argument destructor preserves its script exception",
+			result.IsEmpty() && caught.HasCaught() && caught.Exception() == marker);
+		check_eq("a mapper argument destructor stops subsequent mapping", mapped, 1);
+	}
+
+	{
+		struct borrowed_value
+		{
+			v8::Local<v8::Value>& slot;
+			borrowed_value(v8::Local<v8::Value>& value) : slot(value) {}
+			~borrowed_value() { slot.Clear(); }
+			v8::Local<v8::Value> const& get() const { return slot; }
+		};
+		std::array slots{ marker };
+		auto const copied = [&](v8::Local<v8::Array> result)
+		{
+			v8::Local<v8::Value> first;
+			return slots[0].IsEmpty() && !result.IsEmpty() && result->Length() == 1 &&
+				result->Get(isolate->GetCurrentContext(), 0u).ToLocal(&first) && first == marker;
+		};
+		check("a borrowed mapper result is copied before argument cleanup",
+			copied(v8pp::to_array(isolate, slots, [](borrowed_value const& value) -> v8::Local<v8::Value> const& { return value.slot; })));
+
+		struct proxy
+		{
+			v8::Local<v8::Value>& slot;
+			borrowed_value operator*() const { return borrowed_value{ slot }; }
+		};
+		slots[0] = marker;
+		check("a member getter result is copied before the proxy's temporary owner expires",
+			copied(v8pp::to_array(isolate, std::array{ proxy{ slots[0] } }, &borrowed_value::get)));
+	}
+
+	auto const empty = v8pp::to_array(isolate, std::span<v8::Local<v8::Object>>{}, std::identity{});
+	check("an empty range produces an empty array", !empty.IsEmpty() && empty->Length() == 0);
+
+	int calls = 0;
+	check_ex<std::domain_error>("a native mapper exception propagates",
+		[&]
+		{
+			(void)v8pp::to_array(isolate, std::forward_list<int>{ 1, 2, 3 },
+				[&](int n)
+				{
+					++calls;
+					if (n == 2)
+					{
+						throw std::domain_error("no result");
+					}
+					return v8pp::to_v8(isolate, n);
+				});
+		});
+	check_eq("no mapping after a native exception", calls, 2);
+
+	auto const too_many = std::views::iota(uint64_t{ 0 }, uint64_t{ (std::numeric_limits<uint32_t>::max)() } + 1);
+	check_ex<std::length_error>("an oversized range is rejected before allocation or mapping",
+		[&]
+		{
+			(void)v8pp::to_array(isolate, too_many, [](uint64_t) -> v8::Local<v8::Value> { throw std::logic_error("unexpected call"); });
+		});
+}
+
 void test_convert()
 {
 	auto context = make_test_context();
@@ -1229,5 +1525,6 @@ void test_convert()
 	test_convert_arraybuffer(isolate);
 	test_convert_span(isolate);
 	test_iterator_arrays(isolate);
+	test_to_array(context);
 	test_conversion_failures(context);
 }
