@@ -181,6 +181,52 @@ void test_returned_argument_lifetimes()
 	)"));
 }
 
+void test_argument_copy_exceptions()
+{
+	struct copy_state
+	{
+		v8::Isolate* isolate;
+		v8::Local<v8::Value> exception;
+		int copies = 0;
+		int calls = 0;
+	};
+	struct copied_argument
+	{
+		copy_state* state;
+		explicit copied_argument(copy_state& value) : state(&value) {}
+		copied_argument(copied_argument const& other) : state(other.state)
+		{
+			++state->copies;
+			state->isolate->ThrowException(state->exception);
+			throw std::runtime_error("argument copy failed");
+		}
+		int get() const { return 0; }
+		void set(copied_argument) { ++state->calls; }
+	};
+
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	copy_state state{ isolate, v8::Object::New(isolate) };
+	copied_argument input(state);
+	v8pp::class_<copied_argument> binding(isolate);
+	binding.property("value", &copied_argument::get, &copied_argument::set);
+	context.value("input", binding.reference_external(isolate, &input));
+	context.value("original", state.exception);
+	context.function("consume", [&state](copied_argument) { ++state.calls; });
+
+	check("native argument copy failures preserve the original JavaScript exception", run_script<bool>(context, R"(
+		(() => {
+			let caught = 0;
+			try { consume(input); } catch (e) { if (e === original) ++caught; }
+			try { input.value = input; } catch (e) { if (e === original) ++caught; }
+			return caught === 2;
+		})()
+	)"));
+	check_eq("function and setter each attempt the native argument copy", state.copies, 2);
+	check_eq("native unwinding skips the function and setter bodies", state.calls, 0);
+}
+
 void test_retirement_during_conversion()
 {
 	int calls = 0;
@@ -654,6 +700,7 @@ void test_function()
 
 	test_named_callables();
 	test_returned_argument_lifetimes();
+	test_argument_copy_exceptions();
 	test_retirement_during_conversion();
 	test_nonstandard_exceptions();
 	test_retained_bindings();
