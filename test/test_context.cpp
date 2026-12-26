@@ -168,6 +168,43 @@ void test_context()
 	}
 
 	{
+		int calls = 0;
+		auto context = make_test_context();
+		auto* isolate = context.isolate();
+		v8::HandleScope scope(isolate);
+		context.function("next", [&calls] { return ++calls; });
+		auto script = context.compile_script("next()", "counter.js");
+		check("compile_script returns a script without running it", !script.IsEmpty() && calls == 0);
+		for (int expected : { 1, 2 })
+		{
+			v8::HandleScope run_scope(isolate);
+			v8::Local<v8::Value> result;
+			check("a compiled script runs again in its original context", script->Run(context.impl()).ToLocal(&result));
+			check_eq("each run observes current native state", v8pp::from_v8<int>(isolate, result), expected);
+		}
+
+		{
+			v8::TryCatch caught(isolate);
+			check("compile_script returns an empty handle on syntax failure", context.compile_script("(", "invalid.js").IsEmpty());
+			check("the syntax error keeps its filename",
+				caught.HasCaught() && !caught.Message().IsEmpty() &&
+					v8pp::from_v8<std::string>(isolate, caught.Message()->GetScriptResourceName()) == "invalid.js");
+		}
+		auto error = v8::Object::New(isolate);
+		context.value("error", error);
+		auto retry = context.compile_script("if (next() === 3) throw error; 42", "retry.js");
+		check("compile retry script", !retry.IsEmpty());
+		{
+			v8::TryCatch caught(isolate);
+			check("execution preserves the original exception",
+				retry->Run(context.impl()).IsEmpty() && caught.HasCaught() && caught.Exception() == error);
+		}
+		v8::Local<v8::Value> result;
+		check("a compiled script can run after a caught failure", retry->Run(context.impl()).ToLocal(&result));
+		check_eq("the retry runs against current state", v8pp::from_v8<int>(isolate, result), 42);
+	}
+
+	{
 		v8::Isolate* isolate = nullptr;
 		v8::ArrayBuffer::Allocator* allocator = nullptr;
 		bool add_default_global_methods = false;

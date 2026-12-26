@@ -111,7 +111,11 @@ public:
 	/// Must be invoked in a v8::HandleScope
 	v8::Local<v8::Value> run_file(std::string const& filename);
 
-	/// The same as run_file but uses string as the script source
+	/// Compile in the current V8 context without running the script. The returned
+	/// handle belongs to the caller's HandleScope. An empty handle indicates failure.
+	[[nodiscard]] v8::Local<v8::Script> compile_script(std::string_view source, std::string_view filename = "");
+
+	/// Compile and run source in the current V8 context. Use compile_script for repeated runs.
 	v8::Local<v8::Value> run_script(std::string_view source, std::string_view filename = "");
 
 	/// Set a global value. A throwing JavaScript setter is reported to v8::TryCatch.

@@ -537,25 +537,41 @@ v8::Local<v8::Value> context::run_file(std::string const& filename)
 	return run_script(std::string(std::istreambuf_iterator<char>(stream), {}), filename);
 }
 
+namespace {
+
+v8::MaybeLocal<v8::Script> compile_source(
+	v8::Isolate* isolate, v8::Local<v8::Context> context, std::string_view source, std::string_view filename)
+{
+#if V8_MAJOR_VERSION > 12 || (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION >= 2)
+	v8::ScriptOrigin origin(to_v8(isolate, filename));
+#elif V8_MAJOR_VERSION > 9 || (V8_MAJOR_VERSION == 9 && V8_MINOR_VERSION >= 7)
+	v8::ScriptOrigin origin(isolate, to_v8(isolate, filename));
+#else
+	v8::ScriptOrigin origin(to_v8(isolate, filename));
+#endif
+	return v8::Script::Compile(context, to_v8(isolate, source), &origin);
+}
+
+} // namespace
+
+v8::Local<v8::Script> context::compile_script(std::string_view source, std::string_view filename)
+{
+	v8::EscapableHandleScope scope(isolate_);
+	v8::Local<v8::Script> script;
+	if (!compile_source(isolate_, isolate_->GetCurrentContext(), source, filename).ToLocal(&script))
+	{
+		return {};
+	}
+	return scope.Escape(script);
+}
+
 v8::Local<v8::Value> context::run_script(std::string_view source, std::string_view filename)
 {
 	v8::EscapableHandleScope scope(isolate_);
 	v8::Local<v8::Context> context = isolate_->GetCurrentContext();
-#if V8_MAJOR_VERSION > 12 || (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION >= 2)
-	v8::ScriptOrigin origin(to_v8(isolate_, filename));
-#elif V8_MAJOR_VERSION > 9 || (V8_MAJOR_VERSION == 9 && V8_MINOR_VERSION >= 7)
-	v8::ScriptOrigin origin(isolate_, to_v8(isolate_, filename));
-#else
-	v8::ScriptOrigin origin(to_v8(isolate_, filename));
-#endif
 	v8::Local<v8::Script> script;
-	if (!v8::Script::Compile(context, to_v8(isolate_, source), &origin).ToLocal(&script))
-	{
-		return {};
-	}
-
 	v8::Local<v8::Value> result;
-	if (!script->Run(context).ToLocal(&result))
+	if (!compile_source(isolate_, context, source, filename).ToLocal(&script) || !script->Run(context).ToLocal(&result))
 	{
 		return {};
 	}
