@@ -121,6 +121,7 @@ ctest --test-dir out/release --output-on-failure --no-tests=error
 out/release/v8pp_bench --numeric-calls
 out/release/v8pp_bench --property-scale 10000 mixed shuffled fast-member
 out/release/v8pp_bench --binding-scale 10000 mixed shuffled value shared getter
+out/release/v8pp_bench --member-scale 10000 mixed shuffled lookup shared optimized getter
 ```
 
 Use a current clang-tidy. Check its compile arguments before interpreting diagnostics.
@@ -142,6 +143,13 @@ Use `--numeric-calls` to compare an ordinary callback, `fast_fn` and
 The benchmark rotates the call order and verifies the native invocation
 count and checksum. A diagnostic build reports checked and optimized
 entries separately. A successful call alone cannot tell you which path V8 used.
+
+Use `--member-scale` to compare `ordinary`, `tagged` (`fast_fn`) and
+`optimized` ([fast integer members](wrapping.md#fast-integer-methods-and-getters)).
+Choose `method` or `getter`, raw or shared ownership, and a direct `value` or
+an ID-based `lookup`. The latter removes every seventeenth record after the
+first pass. Check both the cold and warmed results across registrations.
+Each timed read must invoke the native member exactly once, including misses.
 
 Use `--binding-scale` to compare `var`, `getter`, `fast` and `snapshot` on the same
 population. Choose `value` or `label` and `raw` or `shared`. The CSV separates the first
