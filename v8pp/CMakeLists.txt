@@ -192,7 +192,7 @@ if(BUILD_TESTING)
 
 	# Compile each installed header as a consumer would, with no inherited PCH.
 	add_library(v8pp_header_checks OBJECT)
-	v8pp_target_defaults(v8pp_header_checks)
+	v8pp_target_warnings(v8pp_header_checks)
 	set_target_properties(v8pp_header_checks PROPERTIES DISABLE_PRECOMPILE_HEADERS ON UNITY_BUILD OFF)
 	target_link_libraries(v8pp_header_checks PRIVATE v8pp)
 	foreach(header IN LISTS V8PP_HEADERS)
