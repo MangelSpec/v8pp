@@ -32,6 +32,8 @@ jobs:
             - 'test/**'
             - 'plugins/**'
             - 'examples/**'
+            - 'package.json'
+            - 'include_dirs.js'
             - 'CMakeLists.txt'
             - 'cmake/**'
             - '.github/workflows/**'
