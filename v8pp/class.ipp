@@ -520,7 +520,6 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_this(
 
 	auto wrapped = std::make_unique<wrapped_object>(*this, id, size);
 	v8::Local<v8::Object> portable_cell;
-	v8::Local<v8::External> portable_registration;
 #if V8PP_ENABLE_MANAGED_WRAPPERS
 	managed_wrapper_registration* managed_cell = nullptr;
 	if (managed_wrappers_)
@@ -542,7 +541,6 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_this(
 			throw std::runtime_error("native wrapper registration failed");
 		}
 		wrapped->portable_cell.Reset(isolate_, portable_cell);
-		portable_registration = new_external(isolate_, wrapped->registration);
 	}
 	if (retired)
 	{
@@ -594,7 +592,7 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_this(
 	else
 #endif
 	{
-		portable_cell->SetInternalField(0, portable_registration);
+		set_aligned_pointer(portable_cell, 0, entry.registration);
 	}
 	// Rehash preserves the inline handle's address; detach unlinks it before erasure.
 	entry.make_weak(slot.wrapper);
@@ -754,12 +752,11 @@ V8PP_IMPL wrapper_registration* classes::find_registration(v8::Local<v8::Value>&
 			}
 			if (cell->IsObject())
 			{
-				auto entry = cell.As<v8::Object>()->GetInternalField(0).As<v8::Value>();
-				if (!entry->IsExternal())
+				registration = static_cast<wrapper_registration*>(aligned_pointer(cell.As<v8::Object>(), 0));
+				if (!registration)
 				{
 					return nullptr;
 				}
-				registration = static_cast<wrapper_registration*>(external_value(entry.As<v8::External>()));
 			}
 			else if (obj->HasPrivate(context, wrapper_marker(isolate_)).FromMaybe(true) || obj->InternalFieldCount() != 0)
 			{
@@ -979,7 +976,7 @@ V8PP_IMPL void object_registry<Traits>::reset_object(std::unique_ptr<wrapped_obj
 	wrapped->registration->owner.template emplace<0>(nullptr);
 	if (!wrapped->portable_cell.IsEmpty())
 	{
-		to_local(isolate_, wrapped->portable_cell)->SetInternalField(0, v8::Undefined(isolate_));
+		set_aligned_pointer(to_local(isolate_, wrapped->portable_cell), 0, nullptr);
 		wrapped->portable_cell.Reset();
 	}
 	wrapped->portable_registration.reset();
@@ -1144,6 +1141,8 @@ V8PP_IMPL v8::Local<v8::Object> classes::create_portable_cell(v8::Local<v8::Cont
 	{
 		return {};
 	}
+	// Until publication succeeds, a receiver with this private cell must reject lookup.
+	set_aligned_pointer(cell, 0, nullptr);
 	return cell;
 }
 
