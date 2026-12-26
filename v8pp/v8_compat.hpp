@@ -41,38 +41,40 @@ using accessor_setter_callback = v8::AccessorNameSetterCallback;
 // an empty accessor signature. Select the overload supplied by the SDK.
 template<typename ObjectTemplate>
 void set_native_data_property(v8::Local<ObjectTemplate> object, v8::Local<v8::Name> name, v8::AccessorNameGetterCallback getter,
-	accessor_setter_callback setter, v8::Local<v8::Value> data, v8::SideEffectType effect)
+	accessor_setter_callback setter, v8::Local<v8::Value> data, v8::SideEffectType effect,
+	v8::PropertyAttribute attributes = v8::DontDelete)
 {
-	if constexpr (requires { object->SetNativeDataProperty(name, getter, setter, data, v8::DontDelete, effect); })
+	if constexpr (requires { object->SetNativeDataProperty(name, getter, setter, data, attributes, effect); })
 	{
-		object->SetNativeDataProperty(name, getter, setter, data, v8::DontDelete, effect);
+		object->SetNativeDataProperty(name, getter, setter, data, attributes, effect);
 	}
-	else if constexpr (requires { object->SetNativeDataProperty(name, getter, setter, data, v8::DontDelete, {}, effect); })
+	else if constexpr (requires { object->SetNativeDataProperty(name, getter, setter, data, attributes, {}, effect); })
 	{
-		object->SetNativeDataProperty(name, getter, setter, data, v8::DontDelete, {}, effect);
+		object->SetNativeDataProperty(name, getter, setter, data, attributes, {}, effect);
 	}
 	else
 	{
-		object->SetNativeDataProperty(name, getter, setter, data, v8::DontDelete, {}, {}, effect);
+		object->SetNativeDataProperty(name, getter, setter, data, attributes, {}, {}, effect);
 	}
 }
 
 #if V8_MAJOR_VERSION < 12 || (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION < 9)
 template<typename ObjectTemplate>
 void set_class_accessor(v8::Local<ObjectTemplate> object, v8::Local<v8::Name> name, v8::AccessorNameGetterCallback getter,
-	accessor_setter_callback setter, v8::Local<v8::Value> data, v8::SideEffectType effect)
+	accessor_setter_callback setter, v8::Local<v8::Value> data, v8::SideEffectType effect,
+	v8::PropertyAttribute attributes = v8::DontDelete)
 {
-	if constexpr (requires { object->SetAccessor(name, getter, setter, data, v8::DontDelete, effect); })
+	if constexpr (requires { object->SetAccessor(name, getter, setter, data, attributes, effect); })
 	{
-		object->SetAccessor(name, getter, setter, data, v8::DontDelete, effect);
+		object->SetAccessor(name, getter, setter, data, attributes, effect);
 	}
-	else if constexpr (requires { object->SetAccessor(name, getter, setter, data, {}, v8::DontDelete, effect); })
+	else if constexpr (requires { object->SetAccessor(name, getter, setter, data, {}, attributes, effect); })
 	{
-		object->SetAccessor(name, getter, setter, data, {}, v8::DontDelete, effect);
+		object->SetAccessor(name, getter, setter, data, {}, attributes, effect);
 	}
 	else
 	{
-		object->SetAccessor(name, getter, setter, data, {}, v8::DontDelete, {}, effect);
+		object->SetAccessor(name, getter, setter, data, {}, attributes, {}, effect);
 	}
 }
 #endif

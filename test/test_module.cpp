@@ -6,6 +6,7 @@
 #include "test.hpp"
 
 #include <type_traits>
+#include <utility>
 
 static int fun(int x)
 {
@@ -17,10 +18,36 @@ static_assert(std::is_move_assignable_v<v8pp::module>);
 static_assert(!std::is_copy_assignable_v<v8pp::module>);
 static_assert(!std::is_copy_constructible_v<v8pp::module>);
 
+template<typename T>
+concept binds_module_temporary = requires(v8pp::module& m) { m.var<T const>("value", T{}); };
+static_assert(!binds_module_temporary<int>);
+
+namespace {
+
+struct reference_source
+{
+	int value;
+	operator int const&() const { return value; }
+};
+
+template<typename Source>
+concept binds_const_module_source = requires(v8pp::module& m, Source&& source) { m.var<int const>("value", std::forward<Source>(source)); };
+
+static_assert(!binds_const_module_source<reference_source>);
+static_assert(!binds_const_module_source<reference_source const>);
+static_assert(binds_const_module_source<reference_source&>);
+static_assert(binds_const_module_source<int&>);
+static_assert(binds_const_module_source<int const&>);
+static_assert(std::is_member_function_pointer_v<decltype(&v8pp::module::var<int>)>);
+
+} // namespace
+
 void test_module()
 {
 	std::string var;
 	int x = 1;
+	int live = 11;
+	char const* label = "before";
 	auto const get_x = [&x]
 	{
 		return x + 1;
@@ -44,6 +71,9 @@ void test_module()
 
 	module.submodule("consts", consts)
 		.var("var", var)
+		.var("live", live)
+		.var("current", std::as_const(live))
+		.var("label", std::as_const(label))
 		.function("fun", &fun)
 		.value("empty", v8::Null(context.isolate()))
 		.property("rprop", get_x)
@@ -58,6 +88,22 @@ void test_module()
 
 	check_eq("module.var", run_script<std::string>(context, "module.var = 'test'; module.var"), "test");
 	check_eq("var", var, "test");
+
+	check("read-only module variables reject direct and inherited writes", run_script<bool>(context, R"(
+		var alias = module;
+		[alias, Object.create(alias)].every(target => ["current", "label"].every(key => {
+			"use strict";
+			try { target[key] = 50; } catch (e) { return e instanceof TypeError; }
+			return false;
+		})) && alias.current === 11 && alias.label === "before"
+	)"));
+	live = 21;
+	label = "after";
+	check("a const view observes native changes through aliases", run_script<bool>(context, R"(
+		alias.current === 21 && alias.label === "after" && !Reflect.deleteProperty(alias, "current")
+	)"));
+	check_eq("a writable alias still updates the live value", run_script<int>(context, "module.live = 33; alias.current"), 33);
+	check_eq("writable variable changed native storage", live, 33);
 
 	check_eq("module.fun", run_script<int>(context, "module.fun(100)"), 101);
 
@@ -94,6 +140,9 @@ void test_module()
 		})
 	)"));
 	check_eq("retired module getter does not access native state", reads, 1);
+	check("retained module variables reject reads after reset", run_script<bool>(context, R"(
+		try { alias.current; false; } catch (e) { e.message.includes("retired"); }
+	)"));
 
 	struct wrapped_result
 	{

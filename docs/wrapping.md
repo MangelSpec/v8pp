@@ -53,6 +53,18 @@ with `v8pp::class_` template.
 
 The bindings return a reference to the `v8pp::module` for chaining. Keep `x`
 alive for as long as JavaScript can access the variable and the lambda capturing it.
+Use `module.var("current", std::as_const(x))` to expose a read-only view of `x`.
+JavaScript sees later C++ changes, and strict-mode writes throw a `TypeError`.
+For pointer variables, const applies to the pointer itself. The pointee can
+still change. A C-string pointer must keep pointing to valid, non-null,
+null-terminated storage whenever JavaScript reads it.
+
+`var` borrows addressable storage. Do not bind a bit-field or a reference
+produced by a conversion that creates temporary storage. For a bit-field,
+use a getter such as `.property("mode", [&flags] { return flags.mode; })`
+and keep `flags` alive. Const variables always expose reads only, including
+proxy types with a const-qualified assignment operator. Use `property` with
+an explicit setter to expose writes through such a proxy.
 
 ```c++
 // C++ code
@@ -93,13 +105,40 @@ var z = module.sub.g(1); // call C++ anonymous lambda, returns x+1
 A class template in [`v8pp/class.hpp`](../v8pp/class.hpp) is used to register
 a wrapped C++ class in `v8pp` and to bind the class members into V8.
 
-Allowed `class_` bindings:
-  * literal constants with `const_(name, const_value)`
-  * class data members with `var(name, &Class::data_member)`
-  * functions with `function(name, &Class::function_member)`
-  * static class functions, free functions, lambdas with `function(name, function_or_lambda_ref)`
-  * properties with get, and optional set functions or lambdas with `property(name, getter [, setter])`
+Use `function(name, callable)` for a member function, static function, free
+function or lambda. Choose how to expose a value based on when it can change.
 
+| Binding | When v8pp reads the value | Where JavaScript finds it |
+| --- | --- | --- |
+| `class_::var(name, &T::field)` | On every read. Mutable fields also accept writes. | Class prototype |
+| `class_::property(name, getter [, setter])` | On every read, even when there is no setter. Supply a setter to update C++ state. | Class prototype |
+| `class_::const_property(name, field_or_getter)` | Once per new wrapper. | Own data property on the instance |
+| `class_::const_(name, value)` | At registration. | Class prototype |
+| `module::var(name, variable)` | On every read. Mutable variables also accept writes. | Own property on each module instance |
+| `module::const_(name, value)` | At registration. | Own property on each module instance |
+
+A `const` data member bound with `class_::var` has no setter. Strict-mode
+assignment throws a `TypeError`, including on a derived instance. V8 12.9
+and newer expose ordinary class fields and typed properties as JavaScript
+accessors. Earlier versions use native accessors for `var` and untagged
+`property` bindings, so their descriptors can look different.
+
+A snapshot from `const_property` is enumerable, read-only and non-configurable.
+It appears in `Object.keys(instance)`. An object stored as the value can still
+change. Aliases of the same wrapper share the snapshot. Wrapping the native
+object again after retirement takes a fresh snapshot.
+
+Live member access requires a valid native receiver. For an object borrowed
+with `reference_external`, call `unreference_external` before destroying it.
+A retained wrapper still holds its snapshots after retirement.
+`class_<T>::destroy(isolate)` revokes that registration's callbacks, and
+`v8pp::cleanup(isolate)` revokes callbacks across the isolate. Registering
+the class again does not reactivate old callbacks.
+
+`v8pp::fast_fn` tags a function pointer at compile time. For example, a
+property can use `v8pp::fast_fn<&Y::fun>` as its getter. Even when the
+signature is Fast API compatible, v8pp currently uses checked callbacks
+to validate receivers and enforce revocation.
 
 ```c++
 // C++ code
@@ -107,7 +146,7 @@ struct X
 {
 	bool b;
 	int c;
-	X(bool b) : b(b), c(0) {}
+	X(bool value) : b(value), c(0) {}
 };
 
 struct Y : X
@@ -133,8 +172,12 @@ X_class
 	.ctor<bool>()
 	// bind class member variable
 	.var("b", &X::b)
-	// set const property
-	.const_("str", "abc")
+	// set a constant on the prototype
+	.const_("str", "abc");
+
+// Extend the prototype before static_ creates the JavaScript constructor.
+v8pp::class_<X>::extend(isolate).var("c", &X::c);
+X_class
 	// set static property
 	.static_("A", 1)
 	// set static const property
@@ -148,6 +191,9 @@ Y_class
 	.ctor<int, bool>()
 	// inherit bindings from base class
 	.inherit<X>()
+	// expose the current value and a snapshot of the same field
+	.var("current", &Y::var)
+	.const_property("initial", &Y::var)
 	// bind member functions
 	.function("get", &Y::get)
 	.function("set", &Y::set)
@@ -158,9 +204,6 @@ Y_class
 	// bind a static function
 	.function("ext_fun", &ext_fun)
 	;
-
-// Extend existing X bindings
-v8pp::class_<X>::extend(isolate).var("c", &X::c);
 
 // Register both classes before publishing the module instance.
 v8pp::module module(isolate);
@@ -176,6 +219,7 @@ if (!v8pp::set_option(isolate, isolate->GetCurrentContext()->Global(), "module",
 // Use bindings in JavaScript 
 var x = new module.X(true);
 assert(x.b == true);
+assert(x.c === 0);
 assert(x.str == "abc");
 // static property
 assert(x.A === undefined);
@@ -191,12 +235,15 @@ assert(module.X.B === 42);
 var y = new module.Y(10, false);
 assert(y.b == false);
 assert(y.get() == 10);
+assert(y.current === 10 && y.initial === 10);
 assert(y.prop == 20);
 y.set(11);
 assert(y.get() == 11);
 assert(y.wprop == 11);
 y.wprop = 12;
 assert(y.get() == 12);
+assert(y.current === 12 && y.initial === 10);
+assert(Object.keys(y).includes("initial"));
 assert(y.ext_fun() == y.b);
 assert(module.Y.ext_fun(100) == 100);
 ```

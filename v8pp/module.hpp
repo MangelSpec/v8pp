@@ -2,6 +2,7 @@
 
 #include <concepts>
 #include <exception>
+#include <memory>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -103,7 +104,7 @@ public:
 		return value(name, wrap_overload_template<Traits>(isolate_, std::forward<F1>(f1), std::forward<F2>(f2), std::forward<Fs>(fs)...));
 	}
 
-	/// Set a C++ variable in the module with specified name
+	/// Borrow a live variable. Const lvalues expose only reads.
 	template<typename Variable>
 	module& var(char const* name, Variable& var, v8::SideEffectType getter_effect = v8::SideEffectType::kHasSideEffect)
 	{
@@ -112,11 +113,27 @@ public:
 
 		v8::Local<v8::Name> v8_name = v8pp::to_v8_name(isolate_, name);
 		v8::AccessorNameGetterCallback getter = &var_get<Variable>;
-		detail::accessor_setter_callback setter = &var_set<Variable>;
-		v8::Local<v8::Value> data = detail::external_data::set(isolate_, &var);
-		detail::set_native_data_property(obj_, v8_name, getter, setter, data, getter_effect);
+		constexpr bool read_only = std::is_const_v<Variable>;
+		constexpr auto attributes = read_only ? v8::PropertyAttribute(v8::ReadOnly | v8::DontDelete) : v8::DontDelete;
+		detail::accessor_setter_callback setter = nullptr;
+		if constexpr (!read_only)
+		{
+			setter = &var_set<Variable>;
+		}
+		v8::Local<v8::Value> data = detail::external_data::set(isolate_, std::addressof(var));
+		detail::set_native_data_property(obj_, v8_name, getter, setter, data, getter_effect, attributes);
 		return *this;
 	}
+
+	// Explicit var<const T> would otherwise let a temporary escape through the callback.
+	template<typename Variable>
+	requires std::is_const_v<Variable>
+	module& var(char const*, Variable&&, v8::SideEffectType = v8::SideEffectType::kHasSideEffect) = delete;
+
+	// A temporary can also convert to a reference to its own member.
+	template<typename Variable, typename Source>
+	requires(std::is_const_v<Variable> && !std::is_lvalue_reference_v<Source>)
+	module& var(char const*, Source&&, v8::SideEffectType = v8::SideEffectType::kHasSideEffect) = delete;
 
 	/// Set property in the module with specified name and get/set functions
 	template<typename GetFunction, typename SetFunction = detail::none>
