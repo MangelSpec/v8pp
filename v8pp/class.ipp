@@ -714,7 +714,13 @@ V8PP_IMPL typename object_registry<Traits>::pointer_type object_registry<Traits>
 	}
 	if (registration && registration->registry->type == type && registration->registry->uses_traits<Traits>())
 	{
-		return static_cast<object_registry*>(registration->registry)->template unwrap<false>(*registration);
+		// An exact match needs no pointer adjustment. Copy only the requested owner.
+		auto const& object = std::get<pointer_type>(registration->owner);
+		if constexpr (std::same_as<pointer_type, std::shared_ptr<void>>)
+		{
+			count_dispatch(&dispatch_counts::shared_owner_copies);
+		}
+		return object;
 	}
 	count_dispatch(&dispatch_counts::expected_class_lookups);
 	auto& registry = classes::find<Traits>(isolate, type);
