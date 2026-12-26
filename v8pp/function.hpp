@@ -76,6 +76,7 @@ public:
 		group(group const&) = delete;
 		group& operator=(group const&) = delete;
 		void revoke();
+		[[nodiscard]] std::shared_ptr<group_state> const& lifetime() const noexcept { return state_; }
 
 	private:
 		friend class external_data;

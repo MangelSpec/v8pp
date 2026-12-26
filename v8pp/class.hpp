@@ -213,7 +213,7 @@ public:
 	}
 
 	// The caller owns the handle scope, including the exact wrapper retained by an iterator.
-	pointer_type unwrap_object(v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper = nullptr);
+	static pointer_type unwrap_object(v8::Isolate* isolate, type_info const& type, v8::Local<v8::Value> value);
 	void* borrow_receiver(v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper);
 	template<typename T, typename Result>
 	Result unwrap_custom(v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper, external_data::pin const* callback);
@@ -230,7 +230,7 @@ public:
 private:
 	struct external_replacement;
 	template<bool Borrow>
-	std::conditional_t<Borrow, void*, pointer_type> unwrap(v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper);
+	std::conditional_t<Borrow, void*, pointer_type> unwrap(wrapper_registration const& registration);
 
 	struct wrapped_object final : weak_wrapper
 	{
@@ -358,6 +358,7 @@ private:
 
 	using classes_info = std::unordered_map<uintptr_t, std::shared_ptr<class_info>>;
 	classes_info classes_;
+	v8::Global<v8::Private> wrapper_marker_;
 	v8::Global<v8::Private> portable_key_;
 	v8::Global<v8::ObjectTemplate> portable_template_;
 	weak_wrapper* pending_weak_ = nullptr;
@@ -369,7 +370,8 @@ private:
 	};
 	static classes* instance(operation op, v8::Isolate* isolate);
 	explicit classes(v8::Isolate* isolate) : isolate_(isolate) {}
-	wrapper_registration* find_registration(v8::Local<v8::Value>& value, bool managed);
+	wrapper_registration* find_registration(v8::Local<v8::Value>& value, bool managed, std::shared_ptr<callback_group> const& delegation);
+	v8::Local<v8::Private> wrapper_marker();
 	v8::Local<v8::Private> portable_key();
 	v8::Local<v8::Object> create_portable_cell(v8::Local<v8::Context> context);
 	bool idle() const noexcept override { return classes_.empty() && !pending_weak_; }
@@ -1304,14 +1306,14 @@ public:
 	static object_pointer_type unwrap_object(v8::Isolate* isolate, v8::Local<v8::Value> value)
 	{
 		v8::HandleScope scope(isolate);
-		detail::count_dispatch(&detail::dispatch_counts::expected_class_lookups);
-		auto& registry = detail::classes::find<Traits>(isolate, detail::type_id<T>());
 		if constexpr (std::same_as<typename object_registry::cast_traits, raw_ptr_traits>)
 		{
-			return Traits::template static_pointer_cast<T>(registry.unwrap_object(value));
+			return Traits::template static_pointer_cast<T>(object_registry::unwrap_object(isolate, detail::type_id<T>(), value));
 		}
 		else
 		{
+			detail::count_dispatch(&detail::dispatch_counts::expected_class_lookups);
+			auto& registry = detail::classes::find<Traits>(isolate, detail::type_id<T>());
 			return registry.template unwrap_custom<T, object_pointer_type>(value, nullptr, nullptr);
 		}
 	}

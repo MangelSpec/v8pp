@@ -1014,6 +1014,18 @@ void test_retired_receiver()
 
 	Binding first(isolate);
 	first.function("get", &Item::get);
+	struct Unregistered
+	{
+	};
+	auto plain = v8::Object::New(isolate);
+	bool ran = false;
+	isolate->EnqueueMicrotask([](void* data) { *static_cast<bool*>(data) = true; }, &ran);
+	check_ex<std::runtime_error>(
+		"an unknown class fails before walking the delegate", [&] { v8pp::class_<Unregistered, Traits>::unwrap_object(isolate, plain); });
+	bool const early = ran;
+	isolate->PerformMicrotaskCheckpoint();
+	check("a missing class does not run queued jobs during receiver lookup", !early && ran);
+
 	context.value("old", Binding::reference_external(isolate, ptr));
 	check_eq("host-created receiver reaches the native getter", run_script<int>(context, "old.get()"), 1);
 	Binding::unreference_external(isolate, ptr);
@@ -1036,6 +1048,23 @@ void test_retired_receiver()
 	check("retained wrapper still stops delegation after reset", run_script<bool>(context, "rejectsOld()"));
 	check_eq("old wrapper cannot dispatch in a fresh binding generation", native->reads, 2);
 	check_eq("fresh generation still dispatches on a genuine wrapper", run_script<int>(context, "live.get()"), 3);
+
+	bool renewed = false;
+	context.function("renew",
+		[&]
+		{
+			Binding::destroy(isolate);
+			Binding replacement(isolate);
+			renewed = true;
+			return Binding::reference_external(isolate, ptr);
+		});
+	auto delegate = context.run_script("var delegate = Object.create(live); delegate");
+	isolate->EnqueueMicrotask(context.run_script("() => Object.setPrototypeOf(delegate, renew())").As<v8::Function>());
+	auto result = Binding::unwrap_object(isolate, delegate);
+	bool const during_lookup = renewed;
+	isolate->PerformMicrotaskCheckpoint();
+	check("a lookup cannot cross into a replacement binding", during_lookup ? !result : result == ptr);
+	check("the next lookup accepts the replacement", renewed && Binding::unwrap_object(isolate, delegate) == ptr);
 }
 
 template<typename Traits>
