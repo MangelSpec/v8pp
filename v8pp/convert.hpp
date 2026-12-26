@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <ratio>
 #include <span>
 #include <stdexcept>
@@ -26,6 +27,7 @@
 #include "v8pp/dispatch_diagnostics.hpp"
 #include "v8pp/ptr_traits.hpp"
 #include "v8pp/string_utils.hpp"
+#include "v8pp/throw_ex.hpp"
 #include "v8pp/utility.hpp"
 #include "v8pp/v8_compat.hpp"
 
@@ -153,6 +155,215 @@ inline void checked_property(v8::Maybe<bool> result)
 	{
 		throw std::runtime_error("JavaScript property creation failed");
 	}
+}
+
+// Small arrays use stack roots. Buffer at most 1 MiB of handles before
+// streaming own properties, so bulk creation never requests an unbounded backing store.
+class array_builder
+{
+public:
+	static constexpr uint32_t max_size = (std::numeric_limits<uint32_t>::max)();
+	static constexpr std::size_t buffered_capacity = 1024 * 1024 / sizeof(v8::Local<v8::Value>);
+
+	explicit array_builder(v8::Isolate* isolate)
+		: isolate_(isolate)
+		, scope_(isolate)
+		, errors_(isolate)
+#ifdef V8_ENABLE_DIRECT_HANDLE
+		, overflow_(isolate)
+#endif
+	{
+	}
+
+	[[nodiscard]] bool failed() const { return errors_.caught.HasCaught(); }
+
+	// Defer allocation until the output exceeds the stack buffer.
+	void reserve_hint(std::size_t count) noexcept
+	{
+		if (count > elements_.size())
+		{
+			reserved_capacity_ = count < buffered_capacity ? count : buffered_capacity;
+		}
+	}
+
+	template<typename T, typename Project>
+	void append_contiguous(T* data, std::size_t count, Project const& project)
+	{
+		if (failed())
+		{
+			return;
+		}
+		for (std::size_t i = 0; i < count; ++i)
+		{
+			auto const value = project(data[i]);
+			if (failed())
+			{
+				return;
+			}
+			if (!value.IsEmpty())
+			{
+				append(value);
+			}
+		}
+	}
+
+	// Lazy iterators may run JavaScript during any operation, including cleanup.
+	template<typename Iterator, typename Sentinel, typename Project>
+	void append_iterators(Iterator& current, Sentinel& end, Project const& project)
+	{
+		while (!failed() && current != end)
+		{
+			if (failed())
+			{
+				return;
+			}
+			v8::Local<v8::Value> value;
+			{
+				decltype(auto) item = *current;
+				if (failed())
+				{
+					return;
+				}
+				value = project(std::forward<decltype(item)>(item));
+			}
+			if (failed())
+			{
+				return;
+			}
+			if (!value.IsEmpty())
+			{
+				append(value);
+			}
+			++current;
+		}
+	}
+
+	[[nodiscard]] v8::Local<v8::Array> finish()
+	{
+		if (failed())
+		{
+			return {};
+		}
+		if (array_.IsEmpty())
+		{
+			array_ = v8::Array::New(isolate_, overflow_.empty() ? elements_.data() : overflow_.data(), static_cast<int>(size_));
+		}
+		return scope_.Escape(array_);
+	}
+
+private:
+	void append(v8::Local<v8::Value> value)
+	{
+		if (size_ < elements_.size())
+		{
+			elements_[size_] = value;
+		}
+		else if (size_ < overflow_.size())
+		{
+			overflow_[size_] = value;
+		}
+		else
+		{
+			append_slow(value);
+		}
+		++size_;
+	}
+
+	void append_slow(v8::Local<v8::Value> value)
+	{
+		if (size_ < buffered_capacity)
+		{
+			if (!overflow_.empty())
+			{
+				reserved_capacity_ = reserved_capacity_ < buffered_capacity / 2 ? reserved_capacity_ * 2 : buffered_capacity;
+			}
+			overflow_.reserve(reserved_capacity_);
+			overflow_.resize(reserved_capacity_);
+			if (size_ == elements_.size())
+			{
+				for (std::size_t i = 0; i < elements_.size(); ++i)
+				{
+					overflow_[i] = elements_[i];
+				}
+			}
+			overflow_[size_] = value;
+			return;
+		}
+		if (size_ == max_size)
+		{
+			throw std::length_error("Array exceeds the JavaScript length limit");
+		}
+		if (array_.IsEmpty())
+		{
+			array_ = v8::Array::New(isolate_, overflow_.data(), static_cast<int>(overflow_.size()));
+			context_ = isolate_->GetCurrentContext();
+		}
+		checked_property(array_->CreateDataProperty(context_, size_, value));
+	}
+
+	v8::Isolate* isolate_;
+	v8::EscapableHandleScope scope_;
+	rethrow_scope errors_;
+	std::array<v8::Local<v8::Value>, 128> elements_;
+	std::size_t reserved_capacity_ = elements_.size() * 2;
+#ifdef V8_ENABLE_DIRECT_HANDLE
+	// Off-stack direct handles need V8's registered root allocator.
+	v8::LocalVector<v8::Value> overflow_;
+#else
+	std::vector<v8::Local<v8::Value>> overflow_;
+#endif
+	v8::Local<v8::Array> array_;
+	v8::Local<v8::Context> context_;
+	uint32_t size_ = 0;
+};
+
+template<typename Container>
+v8::Local<v8::Array> container_to_array(v8::Isolate* isolate, Container const& value)
+{
+	array_builder elements(isolate);
+	std::uintmax_t const size = value.size();
+	if (elements.failed())
+	{
+		return {};
+	}
+	constexpr int max_size = (std::numeric_limits<int>::max)();
+	if (size > max_size)
+	{
+		throw std::runtime_error("Invalid array length: actual " + std::to_string(size) + " exceeds maximal " + std::to_string(max_size));
+	}
+
+	auto const count = static_cast<std::size_t>(size);
+	elements.reserve_hint(count);
+	auto const project = [isolate, &elements](auto&& raw) -> v8::Local<v8::Value>
+	{
+		using item_type = typename Container::value_type;
+		item_type const& item = std::forward<decltype(raw)>(raw);
+		if constexpr (!std::same_as<std::remove_cvref_t<decltype(raw)>, item_type>)
+		{
+			// A proxy can throw while converting to the declared element type.
+			if (elements.failed())
+			{
+				return {};
+			}
+		}
+		return checked_local<v8::Value>(convert<item_type>::to_v8(isolate, item));
+	};
+
+	if constexpr (std::ranges::contiguous_range<Container const> && std::ranges::sized_range<Container const>)
+	{
+		elements.append_contiguous(std::ranges::data(value), count, project);
+	}
+	else
+	{
+		auto current = value.begin();
+		if (elements.failed())
+		{
+			return {};
+		}
+		auto end = value.end();
+		elements.append_iterators(current, end, project);
+	}
+	return elements.finish();
 }
 
 // V8 treats a negative length as a request to read a null-terminated string.
@@ -974,24 +1185,7 @@ struct convert<Sequence, void>
 		return result;
 	}
 
-	static to_type to_v8(v8::Isolate* isolate, from_type const& value)
-	{
-		constexpr int max_size = (std::numeric_limits<int>::max)();
-		if (value.size() > max_size)
-		{
-			throw std::runtime_error(
-				"Invalid array length: actual " + std::to_string(value.size()) + " exceeds maximal " + std::to_string(max_size));
-		}
-
-		v8::EscapableHandleScope scope(isolate);
-		std::vector<v8::Local<v8::Value>> elements;
-		elements.reserve(value.size());
-		for (item_type const& item : value)
-		{
-			elements.push_back(detail::checked_local<v8::Value>(convert<item_type>::to_v8(isolate, item)));
-		}
-		return scope.Escape(v8::Array::New(isolate, elements.data(), static_cast<int>(elements.size())));
-	}
+	static to_type to_v8(v8::Isolate* isolate, from_type const& value) { return detail::container_to_array(isolate, value); }
 };
 
 // convert Object <-> std::{unordered_}{multi}map
@@ -1111,26 +1305,7 @@ struct convert<Set, void>
 		return result;
 	}
 
-	static to_type to_v8(v8::Isolate* isolate, from_type const& value)
-	{
-		constexpr int max_size = (std::numeric_limits<int>::max)();
-		if (value.size() > static_cast<size_t>(max_size))
-		{
-			throw std::runtime_error(
-				"Invalid array length: actual " + std::to_string(value.size()) + " exceeds maximal " + std::to_string(max_size));
-		}
-
-		v8::EscapableHandleScope scope(isolate);
-		v8::Local<v8::Context> context = isolate->GetCurrentContext();
-		v8::Local<v8::Array> result = v8::Array::New(isolate, static_cast<int>(value.size()));
-		uint32_t i = 0;
-		for (item_type const& item : value)
-		{
-			auto const converted = detail::checked_local<v8::Value>(convert<item_type>::to_v8(isolate, item));
-			detail::checked_property(result->CreateDataProperty(context, i++, converted));
-		}
-		return scope.Escape(result);
-	}
+	static to_type to_v8(v8::Isolate* isolate, from_type const& value) { return detail::container_to_array(isolate, value); }
 };
 
 // convert [first, second] Array <-> std::pair
@@ -1778,15 +1953,10 @@ auto to_v8(v8::Isolate* isolate, T const& value)
 template<typename Iterator>
 v8::Local<v8::Array> to_v8(v8::Isolate* isolate, Iterator begin, Iterator end)
 {
-	v8::EscapableHandleScope scope(isolate);
-	v8::Local<v8::Context> context = isolate->GetCurrentContext();
-	v8::Local<v8::Array> result = v8::Array::New(isolate);
-	for (uint32_t idx = 0; begin != end; ++begin, ++idx)
-	{
-		auto const converted = detail::checked_local<v8::Value>(to_v8(isolate, *begin));
-		detail::checked_property(result->CreateDataProperty(context, idx, converted));
-	}
-	return scope.Escape(result);
+	detail::array_builder result(isolate);
+	result.append_iterators(begin, end,
+		[isolate](auto&& item) { return detail::checked_local<v8::Value>(to_v8(isolate, std::forward<decltype(item)>(item))); });
+	return result.finish();
 }
 
 template<typename T>
