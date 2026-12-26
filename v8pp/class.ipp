@@ -1,6 +1,7 @@
 #include "v8pp/class.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cstdio>
 #include <tuple>
@@ -44,6 +45,12 @@ V8PP_IMPL void weak_wrapper::reset_weak_handle()
 {
 	if (auto* handle = std::exchange(weak_handle, nullptr))
 	{
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+		if (receiver_slot)
+		{
+			state.erase_receiver(std::exchange(receiver_slot, 0));
+		}
+#endif
 		handle->Reset();
 	}
 }
@@ -374,6 +381,12 @@ V8PP_IMPL void object_registry<Traits>::add_base(object_registry& info, cast_fun
 	{
 		throw std::runtime_error(class_name() + " is already inherited from " + info.class_name());
 	}
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+	if (info.fast_members_)
+	{
+		enable_fast_members();
+	}
+#endif
 	bases_.reserve(bases_.size() + 1);
 	info.derivatives_.reserve(info.derivatives_.size() + 1);
 	bases_.emplace_back(info, cast);
@@ -464,12 +477,36 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::find_v8_object(pointer_
 	return find_v8_object_by_id(Traits::pointer_id(ptr));
 }
 
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+// Only indexed wrappers need an alias. After the first weak pass there
+// is no live handle to return, even if the native entry still exists.
+static V8PP_IMPL v8::Local<v8::Object> cache_weak_alias(v8::Isolate* isolate, v8::Global<v8::Object>& alias, weak_wrapper const& entry)
+{
+	auto const* handle = entry.weak_handle;
+	if (!handle)
+	{
+		return {};
+	}
+	assert(entry.receiver_slot);
+	auto wrapper = handle->Get(isolate);
+	alias.Reset(isolate, wrapper);
+	alias.SetWeak();
+	return wrapper;
+}
+#endif
+
 template<typename Traits>
 V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::find_v8_object_by_id(object_id const& id) const
 {
 	auto it = objects_.find(id);
 	if (it != objects_.end())
 	{
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+		if (it->second.wrapper.IsEmpty()) [[unlikely]]
+		{
+			return cache_weak_alias(isolate_, it->second.wrapper, *it->second.receipt);
+		}
+#endif
 		return to_local(isolate_, it->second.wrapper);
 	}
 
@@ -543,6 +580,12 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_this(
 	{
 		throw std::runtime_error("native wrapper registration changed during construction");
 	}
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+	if (fast_members_)
+	{
+		state_.reserve_receivers(1);
+	}
+#endif
 	std::unique_ptr<wrapped_object> replaced;
 	auto position = objects_.end();
 	if (replacement)
@@ -591,8 +634,14 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_this(
 	{
 		set_aligned_pointer(portable_cell, 0, entry.registration);
 	}
-	// Rehash preserves the inline handle's address; detach unlinks it before erasure.
+	// Detach resets the weak handle before erasing its storage.
 	entry.make_weak(slot.wrapper);
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+	if (fast_members_)
+	{
+		state_.index_receiver(entry, obj, *entry.registration);
+	}
+#endif
 	if (replaced)
 	{
 		reset_object(std::move(replaced));
@@ -750,6 +799,236 @@ V8PP_IMPL void* object_registry<Traits>::borrow_receiver(v8::Local<v8::Value> va
 	}
 	return result;
 }
+
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+V8PP_IMPL v8::Local<v8::Function> member_callbacks::make_adapter(v8::Local<v8::Context> context, v8::Local<v8::Value> data) const
+{
+	auto* isolate = context->GetIsolate();
+	auto tmpl = v8::FunctionTemplate::New(
+		isolate, explicit_receiver, data, {}, 0, v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect, optimized);
+	auto invoke = checked_local(tmpl->GetFunction(context));
+	auto fallback = checked_local(v8::Function::New(context, explicit_receiver, data, 0, v8::ConstructorBehavior::kThrow));
+	// Pass the original receiver explicitly. Neither entry is exposed to
+	// JavaScript, and this does not depend on a mutable Function.prototype.call.
+	v8::ScriptCompiler::Source source(v8::String::NewFromUtf8Literal(isolate, R"(
+		"use strict";
+		const fast = arguments[0], checked = arguments[1];
+		return { read() {
+			if (arguments.length) return checked(this, arguments.length);
+			const result = fast(this);
+			return result === result ? result : checked(this);
+		}}.read;
+	)"));
+	auto factory = checked_local(v8::ScriptCompiler::CompileFunction(context, &source));
+	v8::Local<v8::Value> params[]{ invoke, fallback };
+	auto reader = checked_local(factory->Call(context, v8::Undefined(isolate), 2, params));
+	return reader.As<v8::Function>();
+}
+#endif
+
+template<typename Traits>
+V8PP_IMPL void object_registry<Traits>::install_reader(std::string_view name, bool property, member_callbacks entries)
+{
+	auto* iso = isolate();
+	v8::HandleScope scope(iso);
+	auto context = iso->GetCurrentContext();
+	if (context.IsEmpty())
+	{
+		throw std::runtime_error("fast members require an entered context");
+	}
+	native_dispatch_scope dispatch(iso);
+	auto registry = shared_from_this();
+	rethrow_scope errors(iso);
+	auto key = v8pp::to_v8_name(iso, name);
+	v8::Isolate::SuppressMicrotaskExecutionScope suppress(iso, context->GetMicrotaskQueue());
+	auto data = external_data::set(iso, this, &callbacks);
+	external_data::pin registration(data);
+	auto constructor = checked_local(js_function_template()->GetFunction(context));
+	auto target = checked_local(constructor->Get(context, v8::String::NewFromUtf8Literal(iso, "prototype")));
+	if (!target->IsObject() || target->IsProxy() || registry->retired || !registration.live())
+	{
+		throw std::runtime_error("invalid prototype for fast member registration");
+	}
+	v8::Local<v8::Function> reader;
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+	bool const use_adapter = context->IsCodeGenerationFromStringsAllowed();
+	if (use_adapter)
+	{
+		reader = entries.make_adapter(context, data);
+	}
+	else
+#endif
+	{
+		reader = checked_local(v8::Function::New(context, entries.checked, data, 0, v8::ConstructorBehavior::kThrow));
+	}
+	if (registry->retired || !registration.live() || errors.caught.HasCaught())
+	{
+		throw std::runtime_error("native class changed during fast member registration");
+	}
+	checked_property(reader->DefineOwnProperty(
+		context, v8::String::NewFromUtf8Literal(iso, "name"), key, v8::PropertyAttribute(v8::ReadOnly | v8::DontEnum)));
+	auto prototype = target.template As<v8::Object>();
+	if (property)
+	{
+		v8::PropertyDescriptor descriptor(reader, v8::Undefined(iso));
+		descriptor.set_enumerable(true);
+		descriptor.set_configurable(false);
+		checked_property(prototype->DefineProperty(context, key, descriptor));
+	}
+	else
+	{
+		checked_property(prototype->DefineOwnProperty(context, key, reader));
+	}
+	if (registry->retired || !registration.live())
+	{
+		throw std::runtime_error("native class changed during fast member registration");
+	}
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+	if (use_adapter && !managed_wrappers_)
+	{
+		enable_fast_members();
+	}
+#endif
+}
+
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+// V8 uses fewer than 32 hash bits. Spread them across large tables too.
+static V8PP_IMPL size_t receiver_bucket(int hash, size_t mask)
+{
+	return (static_cast<uint32_t>(hash) * 2654435761u) & mask;
+}
+
+V8PP_IMPL void classes::reserve_receivers(size_t extra)
+{
+	if (receiver_used_ + extra <= receivers_.size() / 2)
+	{
+		return;
+	}
+	// Rebuild before publication, leaving room for churn even if most
+	// of the occupied slots are tombstones. Slot numbers are one-based.
+	auto const count = receiver_count_ + extra;
+	auto const capacity = std::bit_ceil(std::max<size_t>({ 16, count * 2, receiver_count_ * 3 }));
+	if (capacity > std::numeric_limits<uint32_t>::max())
+	{
+		throw std::length_error("too many fast member receivers");
+	}
+	std::vector<fast_receiver> old(capacity);
+	std::vector<weak_wrapper*> previous(capacity);
+	receivers_.swap(old);
+	receipts_.swap(previous);
+	receiver_count_ = 0;
+	receiver_used_ = 0;
+	for (size_t i = 0; i != old.size(); ++i)
+	{
+		if (previous[i])
+		{
+			insert_receiver(std::move(old[i]), *previous[i]);
+		}
+	}
+}
+
+V8PP_IMPL void classes::insert_receiver(fast_receiver&& entry, weak_wrapper& receipt)
+{
+	auto const mask = receivers_.size() - 1;
+	auto i = receiver_bucket(entry.hash, mask);
+	while (receivers_[i].registry)
+	{
+		i = (i + 1) & mask;
+	}
+	auto& slot = receivers_[i];
+	receiver_used_ += !slot.hash;
+	slot = std::move(entry);
+	receipts_[i] = &receipt;
+	receipt.receiver_slot = static_cast<uint32_t>(i + 1);
+	receipt.weak_handle = &slot.handle;
+	++receiver_count_;
+}
+
+V8PP_IMPL void classes::erase_receiver(uint32_t index)
+{
+	// A first weak pass can only reset its own handle. Keep the hash as a
+	// tombstone so a collision never hides a later live wrapper.
+	auto& slot = receivers_[index - 1];
+	receipts_[index - 1] = nullptr;
+	slot.object = nullptr;
+	slot.registry = nullptr;
+	--receiver_count_;
+}
+
+V8PP_IMPL void classes::index_receiver(weak_wrapper& entry, v8::Local<v8::Object> wrapper, wrapper_registration const& registration)
+{
+	auto const* raw = std::get_if<void*>(&registration.owner);
+	void* object = raw ? *raw : std::get<std::shared_ptr<void>>(registration.owner).get();
+	insert_receiver({ wrapper->GetIdentityHash(), std::move(*entry.weak_handle), registration.registry, object }, entry);
+}
+
+template<typename Traits>
+V8PP_IMPL void object_registry<Traits>::enable_fast_members()
+{
+	if (fast_members_)
+	{
+		return;
+	}
+	for (auto* child : derivatives_)
+	{
+		child->enable_fast_members();
+	}
+	state_.reserve_receivers(objects_.size());
+	for (auto& [id, entry] : objects_)
+	{
+		if (!entry.wrapper.IsEmpty())
+		{
+			v8::HandleScope scope(isolate_);
+			state_.index_receiver(*entry.receipt, entry.wrapper.Get(isolate_), *entry.receipt->registration);
+		}
+	}
+	fast_members_ = true;
+}
+
+template<typename Traits>
+V8PP_IMPL void* object_registry<Traits>::borrow_fast_receiver(v8::Local<v8::Value> value)
+{
+#if V8PP_ENABLE_MANAGED_WRAPPERS
+	if (managed_wrappers_)
+	{
+		// With delegation disabled the managed lookup only reads V8's tagged wrapper cell.
+		auto* registration = state_.find_registration(value, true, {});
+		return registration ? unwrap<true>(*registration) : nullptr;
+	}
+#endif
+	if (!value->IsObject())
+	{
+		return nullptr;
+	}
+	// GetPrivate and prototype walks can enter JS. Match an existing weak
+	// handle instead. A hash collision never authenticates a receiver.
+	count_dispatch(&dispatch_counts::receiver_checks);
+	auto obj = value.As<v8::Object>();
+	auto const& receivers = state_.receivers_;
+	if (receivers.empty())
+	{
+		return nullptr;
+	}
+	auto const hash = obj->GetIdentityHash();
+	auto const mask = receivers.size() - 1;
+	for (auto i = receiver_bucket(hash, mask); receivers[i].hash; i = (i + 1) & mask)
+	{
+		auto const& entry = receivers[i];
+		if (entry.hash == hash && entry.registry && entry.handle == obj)
+		{
+			auto ptr = entry.object;
+			auto const* source = entry.registry;
+			if (source != this &&
+				(source->retired || source->traits != traits || !static_cast<object_registry const*>(source)->cast(ptr, type)))
+			{
+				return nullptr;
+			}
+			return ptr;
+		}
+	}
+	return nullptr;
+}
+#endif
 
 // An empty lifetime restricts lookup to the receiver. On success value is the exact wrapper.
 V8PP_IMPL wrapper_registration* classes::find_registration(
@@ -1008,6 +1287,16 @@ V8PP_IMPL auto object_registry<Traits>::unwrap(wrapper_registration const& regis
 template<typename Traits>
 V8PP_IMPL void object_registry<Traits>::reset_object(std::unique_ptr<wrapped_object> wrapped)
 {
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+	// Drop a large, empty table outside the first weak pass. Keep the
+	// smallest allocation for hosts that repeatedly wrap a single object.
+	if (fast_members_ && !state_.receiver_count_ && state_.receivers_.size() > 16)
+	{
+		decltype(state_.receivers_){}.swap(state_.receivers_);
+		decltype(state_.receipts_){}.swap(state_.receipts_);
+		state_.receiver_used_ = 0;
+	}
+#endif
 	++native_dispatch_state::get(isolate_)->retirements;
 	assert(!wrapped->registration->registry && "Remove the registry link before releasing the owner");
 	assert(!wrapped->weak_handle && "Reset the weak handle before releasing the owner");

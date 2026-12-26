@@ -23,7 +23,7 @@ struct GCObj
 	GCObj& operator=(GCObj const&) = delete;
 	~GCObj() { --instance_count; }
 
-	int get() const { return value; }
+	int get() const noexcept { return value; }
 };
 
 std::atomic<int> GCObj::instance_count = 0;
@@ -365,7 +365,7 @@ void test_explicit_destruction_between_weak_passes()
 	check_eq("the late weak callback does not repeat native destruction", releases, 1);
 }
 
-void test_shared_reimport_between_weak_passes(bool initially_imported)
+void test_shared_reimport_between_weak_passes(bool initially_imported, bool fast = false)
 {
 	using Traits = v8pp::shared_ptr_traits;
 	using Binding = v8pp::class_<GCObj, Traits>;
@@ -376,11 +376,17 @@ void test_shared_reimport_between_weak_passes(bool initially_imported)
 	v8::HandleScope scope(isolate);
 	v8::Global<v8::Object> witness;
 	Binding binding(isolate, [&](v8::Isolate*, std::shared_ptr<GCObj> const&) { ++releases; });
+	if (fast)
+	{
+		binding.fast_property<&GCObj::get>("value");
+	}
 	auto native = Traits::create<GCObj>(7);
 	std::weak_ptr<GCObj> lifetime = native;
 	{
 		v8::HandleScope wrapper_scope(isolate);
 		auto wrapper = initially_imported ? Binding::import_external(isolate, native) : Binding::reference_external(isolate, native);
+		// Native lookup may cache a second weak handle. Both must clear in the first pass.
+		check("native lookup returns the original wrapper", Binding::find_object(isolate, native) == wrapper);
 		passes.watch(isolate, witness, wrapper);
 		check_ex<std::runtime_error>("import rejects an already live wrapper", [&] { Binding::import_external(isolate, native); });
 	}
@@ -623,6 +629,7 @@ void test_gc_stress()
 	test_explicit_destruction_between_weak_passes<v8pp::shared_ptr_traits>();
 	test_shared_reimport_between_weak_passes(false);
 	test_shared_reimport_between_weak_passes(true);
+	test_shared_reimport_between_weak_passes(true, true);
 	test_shared_reimport_with_second_pass_during_preparation(false);
 	test_shared_reimport_with_second_pass_during_preparation(true);
 #endif

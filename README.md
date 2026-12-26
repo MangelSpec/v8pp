@@ -72,8 +72,8 @@ enter the context, run a script and check its result.
 - **Repeated execution.** [Compile a script once](docs/context.md#reusing-a-script)
   or [share values between contexts](docs/context.md#sharing-state-between-contexts)
   on the same isolate.
-- **Numeric calls.** [`v8pp::wrap_fast_function`](docs/wrapping.md#opting-in-to-numeric-fast-calls)
-  opts eligible non-reentrant integer functions into V8 fast calls.
+- **Numeric calls.** Opt eligible integer [functions](docs/wrapping.md#opting-in-to-numeric-fast-calls)
+  and [methods or getters](docs/wrapping.md#fast-integer-methods-and-getters) into V8 fast calls.
   `v8pp::fast_fn` uses checked callbacks. [Measure dispatch](docs/cpp-style.md#review-and-performance-checks)
   with your V8 build and workload.
 

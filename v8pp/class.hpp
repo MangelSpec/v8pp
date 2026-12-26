@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -137,6 +138,20 @@ struct weak_wrapper
 	weak_wrapper** previous = nullptr;
 	weak_wrapper* next = nullptr;
 	bool detached = false;
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+	uint32_t receiver_slot = 0;
+#endif
+};
+
+struct member_callbacks
+{
+	v8::FunctionCallback checked;
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+	v8::FunctionCallback explicit_receiver;
+	v8::CFunction const* optimized;
+
+	v8::Local<v8::Function> make_adapter(v8::Local<v8::Context> context, v8::Local<v8::Value> data) const;
+#endif
 };
 
 template<typename Traits>
@@ -243,6 +258,11 @@ public:
 	// The caller owns the handle scope, including the exact wrapper retained by an iterator.
 	static pointer_type unwrap_object(v8::Isolate* isolate, type_info const& type, v8::Local<v8::Value> value);
 	void* borrow_receiver(v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper);
+	void install_reader(std::string_view name, bool property, member_callbacks entries);
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+	void enable_fast_members();
+	void* borrow_fast_receiver(v8::Local<v8::Value> value);
+#endif
 	template<typename T, typename Result>
 	Result unwrap_custom(v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper, external_data::pin const* callback);
 
@@ -331,7 +351,7 @@ private:
 		object_entry(object_entry&&) = delete;
 		object_entry& operator=(object_entry&&) = delete;
 
-		v8::Global<v8::Object> wrapper;
+		mutable v8::Global<v8::Object> wrapper;
 		std::unique_ptr<wrapped_object> receipt;
 	};
 
@@ -360,6 +380,9 @@ private:
 	factory_call* factory_call_ = nullptr;
 	bool auto_wrap_objects_ = false;
 	bool const managed_wrappers_;
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+	bool fast_members_ = false;
+#endif
 };
 
 class classes final : public registration_lifetime
@@ -405,6 +428,27 @@ private:
 	bool idle() const noexcept override { return classes_.empty() && !pending_weak_; }
 	void release_if_idle();
 	v8::Isolate* isolate_;
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+	// Only opted-in classes and their derivatives move their existing
+	// weak handles here. Slots borrow the registration's owner.
+	struct alignas(32) fast_receiver
+	{
+		int hash = 0;
+		v8::Global<v8::Object> handle;
+		class_info const* registry = nullptr;
+		void* object = nullptr;
+	};
+	std::vector<fast_receiver> receivers_;
+	// Rehash needs to update each receipt. Keep those links off the read path.
+	std::vector<weak_wrapper*> receipts_;
+	size_t receiver_count_ = 0;
+	size_t receiver_used_ = 0;
+
+	void reserve_receivers(size_t extra);
+	void insert_receiver(fast_receiver&& entry, weak_wrapper& receipt);
+	void erase_receiver(uint32_t slot);
+	void index_receiver(weak_wrapper& entry, v8::Local<v8::Object> wrapper, wrapper_registration const& registration);
+#endif
 };
 
 } // namespace v8pp::detail
@@ -441,6 +485,88 @@ T* borrow_receiver(external_data::pin const& callback, v8::Local<v8::Value> valu
 template<typename T, typename Function>
 using class_callable = std::conditional_t<std::is_member_function_pointer_v<std::decay_t<Function>>,
 	typename function_traits<std::decay_t<Function>>::template pointer_type<T>, std::decay_t<Function>>;
+
+template<typename T, typename Traits, auto Read>
+concept fast_reader = (std::same_as<Traits, raw_ptr_traits> || std::same_as<Traits, shared_ptr_traits>) &&
+	is_fast_reader<T, decltype(Read)> && Read != nullptr;
+
+template<typename T, typename Traits, auto Read>
+struct member_callback
+{
+	template<bool ExplicitReceiver>
+	static void checked(v8::FunctionCallbackInfo<v8::Value> const& args)
+	{
+		auto* isolate = args.GetIsolate();
+		v8::HandleScope scope(isolate);
+		rethrow_scope errors(isolate);
+		try
+		{
+			native_dispatch_scope dispatch(isolate);
+			external_data::pin callback(args.Data());
+			if (args.Length() != (ExplicitReceiver ? 1 : 0))
+			{
+				throw std::runtime_error("Argument count does not match function definition. Expected 0 arguments");
+			}
+			auto receiver = ExplicitReceiver ? args[0] : args.This().As<v8::Value>();
+			auto* object = borrow_receiver<T, Traits>(callback, receiver);
+			if (errors.caught.HasCaught())
+			{
+				return;
+			}
+			if (!object || !callback.live())
+			{
+				throw std::runtime_error("method called on null instance");
+			}
+			count_dispatch(&dispatch_counts::checked_member_entries);
+			args.GetReturnValue().Set((object->*Read)());
+		}
+		catch (std::exception const& ex)
+		{
+			if (!errors.caught.HasCaught())
+			{
+				throw_ex(isolate, ex.what());
+			}
+		}
+		catch (...)
+		{
+			throw_unknown_exception(isolate, errors.caught);
+		}
+	}
+
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+	static double optimized(v8::Local<v8::Object>, v8::Local<v8::Value> receiver, v8::FastApiCallbackOptions& options)
+	{
+		auto* entry = static_cast<callback_group::record*>(aligned_pointer(options.data.As<v8::Object>(), 0));
+		if (entry && entry->live() && !entry->dispatch->first_pending)
+		{
+			native_dispatch_scope dispatch(options.isolate);
+			external_data::pin callback(options.data);
+			auto* binding = static_cast<object_registry<Traits>*>(callback.binding());
+			if (binding && !binding->retired)
+			{
+				if (auto* object = static_cast<T*>(binding->borrow_fast_receiver(receiver)))
+				{
+					count_dispatch(&dispatch_counts::optimized_member_entries);
+					return (object->*Read)();
+				}
+			}
+		}
+		// No user code has run, and no integer result can collide with this signal.
+		count_dispatch(&dispatch_counts::member_retries);
+		return std::numeric_limits<double>::quiet_NaN();
+	}
+#endif
+
+	static member_callbacks entries()
+	{
+#ifdef V8PP_HAS_FAST_NUMERIC_CALLS
+		static auto const fast = v8::CFunction::Make(&optimized);
+		return { &checked<false>, &checked<true>, &fast };
+#else
+		return { &checked<false> };
+#endif
+	}
+};
 
 /// Holds begin/end function objects and provides V8 callbacks for the iterator protocol.
 /// Used by class_<T>::iterable() to implement Symbol.iterator.
@@ -1295,6 +1421,25 @@ public:
 		auto const converted = convert_constant(value);
 		detail::checked_property(constructor->DefineOwnProperty(
 			context, v8pp::to_v8_name(iso, name), converted, v8::PropertyAttribute(v8::DontDelete | (readonly ? v8::ReadOnly : 0))));
+		return *this;
+	}
+
+	/// Install a live integer method on the current context's prototype after template setup.
+	/// Read must never enter V8, allocate on the JS heap or run JS, including in destructors.
+	template<auto Read>
+	requires detail::fast_reader<T, Traits, Read>
+	class_& fast_method(std::string_view name)
+	{
+		class_info_.install_reader(name, false, detail::member_callback<T, Traits, Read>::entries());
+		return *this;
+	}
+
+	/// Install a read-only getter with the same constraints as fast_method.
+	template<auto Read>
+	requires detail::fast_reader<T, Traits, Read>
+	class_& fast_property(std::string_view name)
+	{
+		class_info_.install_reader(name, true, detail::member_callback<T, Traits, Read>::entries());
 		return *this;
 	}
 
