@@ -3,8 +3,8 @@ cmake_minimum_required(VERSION 3.20)
 include(cmake/ConfigHeader.cmake)
 project(v8pp
 	VERSION ${V8PP_VERSION}
-	DESCRIPTION "Bind C++ functions and classes into V8 JavaScript engine"
-	HOMEPAGE_URL https://github.com/pmed/v8pp
+	DESCRIPTION "C++23 bindings for the V8 JavaScript engine"
+	HOMEPAGE_URL https://github.com/MangelSpec/v8pp
 	LANGUAGES CXX
 )
 

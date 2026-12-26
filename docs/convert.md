@@ -1,54 +1,66 @@
 # Data conversion
 
-V8 has a set of classes for JavaScript types - `Object`, `Array`, `Number`, 
-and others. There is a `v8pp::convert` template to convert fundamental and
-user-defined C++ types from and to V8 JavaScript types in a header file
-[`v8pp/convert.hpp`](../v8pp/convert.hpp)
+Use `v8pp::to_v8` to create a JavaScript value and `v8pp::from_v8<T>` to
+read one. [`<v8pp/convert.hpp>`](../v8pp/convert.hpp) supplies the same
+converters used by [bound functions and properties](wrapping.md). The examples
+assume an entered [context](context.md) and a live `v8::HandleScope` on
+`isolate`. Include the standard headers for the C++ types you use.
 
-Function template `v8pp::to_v8(v8::Isolate*, T const& value)` converts a C++
-value to a V8 Value instance:
+```cpp
+auto number = v8pp::to_v8(isolate, 42);
+auto text = v8pp::to_v8(isolate, "42");
 
-```c++
-v8::Isolate* isolate = v8::Isolate::GetCurrent();
-
-v8::Local<v8::Value>  v8_int = v8pp::to_v8(isolate, 42);
-v8::Local<v8::String> v8_str = v8pp::to_v8(isolate, "hello");
+int count = v8pp::from_v8<int>(isolate, number);         // 42
+auto parsed = v8pp::try_from_v8<int>(isolate, text);     // std::nullopt
+int fallback = v8pp::from_v8<int>(isolate, text, -1);    // -1
 ```
 
-The opposite function template `v8pp::from_v8<T>(v8::Isolate*, v8::Local<v8::Value> value)`
-converts a V8 value to a C++ value of explicitly declared type `T`.
+Choose how to handle a mismatch.
 
-The selected converter determines how invalid inputs are handled. For example,
-numeric converters throw `std::invalid_argument` and wrapped pointers return
-`nullptr` when the object cannot be unwrapped.
+- `from_v8<T>` uses the converter's failure policy. For example, reading a
+  string as an integer throws `v8pp::invalid_argument`. Reading an unrelated
+  object as a wrapped pointer returns a null pointer.
+- `try_from_v8<T>` returns an empty optional for a type mismatch. Nested
+  conversions can still throw. For example, an array can have the wrong
+  length for `std::array<T, N>` or contain an invalid element.
+- `from_v8<T>(isolate, value, fallback)` uses the fallback only when
+  `convert<T>::is_valid` fails. A value that passes this initial check can
+  still fail conversion.
 
-An overloaded function `v8pp::from_v8<T>(v8::Isolate*, v8::Local<v8::Value>, T const& default_value)`
-returns `default_value` when the converter's `is_valid` check fails. Exceptions
-from the conversion itself propagate to the caller.
+Getters, proxies and string coercion can run JavaScript. Check for a
+[pending exception](exceptions.md) before treating a failed conversion as
+an absent value.
 
-```c++
-auto i = v8pp::from_v8<int>(isolate, v8_int); // i == 42
-auto s = v8pp::from_v8<std::string>(isolate, v8_str); // s = "hello"
+## Conversion reference
 
-v8pp::from_v8<int>(isolate, v8_str); // throws std::invalid_argument("expected Number")
+| C++ type | JavaScript representation |
+| --- | --- |
+| `bool` | Boolean |
+| Integers, floating-point types, enums | [Number](#numbers-and-time). A 64-bit integer also accepts BigInt input. |
+| `std::chrono::duration`, `std::chrono::time_point` | [Milliseconds](#numbers-and-time) as a Number |
+| Strings, string views, character pointers, `std::filesystem::path` | [String](#strings) |
+| `std::optional<T>`, `std::variant<Ts...>` | [Optional value or selected alternative](#optional-values-and-variants) |
+| `std::vector<T>`, `std::deque<T>`, `std::list<T>` | [Array](#arrays-and-objects), with a special case for byte vectors |
+| `std::set<T>`, `std::unordered_set<T>` | Array in container iteration order |
+| `std::array<T, N>`, `std::tuple<Ts...>`, `std::pair<K, V>` | Array of exactly the corresponding length |
+| `std::map`, `std::unordered_map` | Object with a property for each key |
+| `std::vector<uint8_t>` | [ArrayBuffer](#binary-data). Also accepts an ArrayBufferView. |
+| `std::span<T>` of supported numeric types | [TypedArray](#binary-data), C++ to JavaScript only |
+| `T*`, `T&`, `std::shared_ptr<T>` for a registered class | [Wrapped object](#wrapped-c-objects) |
+| `v8::Local<T>` | Existing handle. Check the JavaScript type before casting. |
+| `v8pp::promise<T>` | [Promise](utilities.md#promises), C++ to JavaScript only |
 
-auto i2 = v8pp::from_v8<int>(isolate, v8_str, -1); // i2 == -1 
-```
+## Numbers and time
 
-Currently v8pp allows following conversions:
+Boolean and numeric converters require the corresponding JavaScript type.
+For integers up to 32 bits, conversion follows V8's signed or unsigned
+32-bit rules, then narrows to the requested type. Fractional values can
+truncate and oversized values can wrap. Enums use their underlying type.
 
-  * `bool` <-> `v8::Boolean`
-  * integral type (`short`, `int`, `long`, and unsigned) <-> `v8::Number`
-  * C++ `enum` <--> `v8::Number`
-  * floating point (`float`, `double`) <-> `v8::Number`
-  * `std::chrono::duration` and `std::chrono::time_point` <-> `v8::Number` in milliseconds
-  * string <-> `v8::String`
-  * `std::vector<T>` <-> `v8::Array`
-  * `std::map<Key, Value>` <-> `v8::Object`
-  * [wrapped](wrapping.md) C++ objects <-> `v8::Object`
-
-JavaScript `Number` cannot represent every integer beyond ±2^53. The
-64-bit converters also accept a lossless `BigInt` input and return a `Number`.
+The 64-bit integer converters accept an in-range Number or a losslessly
+convertible BigInt. They always produce a Number. JavaScript cannot
+represent every integer beyond ±2⁵³, so a large identifier may lose
+precision on the way back to JavaScript.
 
 Integral durations truncate fractional ticks toward zero. Time points round
 input to the nearest epoch millisecond, with ties away from zero, before
@@ -62,18 +74,17 @@ to JavaScript truncates to whole milliseconds and throws
 
 Use `std::string` for UTF-8 and `std::u16string` for UTF-16. Windows also
 supports UTF-16 `std::wstring`. The string overloads accept null-terminated
-text or an explicit length in code units.
+text or an explicit length in code units. Reading a non-string value can
+invoke JavaScript's `ToString` conversion. To require an actual string,
+check `!value.IsEmpty() && value->IsString()` first.
 
-```c++
-v8::Isolate* isolate = v8::Isolate::GetCurrent();
+```cpp
+auto name = v8pp::to_v8(isolate, "violet");
+auto owner = v8pp::from_v8<std::string_view>(isolate, name);
+std::string_view view = owner; // valid while owner is alive and unchanged
 
-v8::Local<v8::String> v8_str1 = v8pp::to_v8(isolate, std::string("UTF-8 encoded std::string"));
-v8::Local<v8::String> v8_str2 = v8pp::to_v8(isolate, "UTF-8 encoded C-string");
-v8::Local<v8::String> v8_str3 = v8pp::to_v8(isolate, u"UTF-16 encoded string with optional explicit length", 21);
-
-auto const str1 = v8pp::from_v8<std::string>(isolate, v8_str1);
-auto const str2 = v8pp::from_v8<char const*>(isolate, v8_str2); // keeps the converted text alive
-auto const str3 = v8pp::from_v8<std::u16string>(isolate, v8_str3);
+auto prefix = v8pp::to_v8(isolate, u"violet", 3);
+auto letters = v8pp::from_v8<std::u16string>(isolate, prefix); // u"vio"
 ```
 
 The direct `from_v8` result for a string view or character pointer owns the
@@ -88,30 +99,58 @@ later use. Also use owning strings for elements of containers, tuples,
 variants and optionals converted from JavaScript. Those types store the
 requested element type and cannot keep a temporary conversion owner alive.
 
-## Arrays and Objects
+## Optional values and variants
 
-There is a `v8pp::to_v8(v8::Isolate*, InputIterator begin, InputIterator end)`
-and `v8pp::to_v8(v8::Isolate* isolate, std::initializer_list<T> const& init)`
-function templates to convert a pair of input iterators or initializer list of
-elements to V8 `Array`:
+`from_v8<std::optional<T>>` treats an empty handle, `null` and `undefined`
+as an empty optional. An empty `std::optional<T>` converts back to
+`undefined`. With `try_from_v8<std::optional<T>>`, the outer optional reports
+conversion success and the inner optional holds the value, if present.
 
-```c++
-std::list<std::string> container{ "a", "b", "c" };
-v8::Local<v8::Array> v8_arr = v8pp::to_v8(isolate, container.begin(), container.end());
-v8::Local<v8::Array> v8_arr2 = v8pp::to_v8(isolate, { 1, 2, 3 });
+Use a variant when `null` and `undefined` have different meanings.
 
-auto arr = v8pp::from_v8<std::vector<std::string>>(isolate, v8_arr);
-auto arr2 = v8pp::from_v8<std::array<int, 3>>(isolate, v8_arr2);
+```cpp
+using field = std::variant<int, std::nullopt_t, std::monostate>;
+auto clear = v8pp::from_v8<field>(isolate, v8::Null(isolate));      // std::nullopt_t
+auto skip = v8pp::from_v8<field>(isolate, v8::Undefined(isolate)); // std::monostate
 ```
 
-The library allows conversion between `std::vector<T>` and `v8::Array` if
-type `T` is convertible.
+The JavaScript value kind determines which groups of alternatives v8pp
+tries. Within a group, declaration order matters. For example, a small
+positive integer can fit both a signed and an unsigned integer of the
+same width. The first matching alternative wins. An unsupported input can
+throw even with `try_from_v8`.
+
+## Arrays and objects
+
+Pass a sequence, two input iterators or an initializer list to `to_v8`.
+Read the resulting array into a compatible sequence or set. Sets apply
+their own ordering and duplicate rules.
+
+```cpp
+std::list<std::string> names{ "red", "green", "blue" };
+auto colors = v8pp::to_v8(isolate, names.begin(), names.end());
+auto labels = v8pp::from_v8<std::vector<std::string>>(isolate, colors);
+
+auto values = v8pp::to_v8(isolate, { 1, 2, 3 });
+auto rgb = v8pp::from_v8<std::array<int, 3>>(isolate, values);
+
+std::map<std::string, int> counts{ { "red", 2 }, { "blue", 1 } };
+auto object = v8pp::to_v8(isolate, counts);
+auto copy = v8pp::from_v8<std::map<std::string, int>>(isolate, object);
+```
+
+Maps use JavaScript object properties. Keys that produce the same property
+name overwrite each other. On input, v8pp enumerates property names with
+`GetPropertyNames` and reads each property. This can include inherited
+properties and invoke getters.
+
+### Mapping ranges
 
 Use `v8pp::to_array` to project a range into a fresh array of existing
 JavaScript values. For example, a reset persistent handle produces an
 empty local and is skipped. The other objects retain their identity and order.
 
-```c++
+```cpp
 v8::Local<v8::Array> collect_objects(v8::Isolate* isolate,
     std::vector<v8::Global<v8::Object>> const& objects)
 {
@@ -134,165 +173,113 @@ several times during one increment. If the predicate calls JavaScript, it
 must stop the search on failure. Returning `false` can resume the search
 while an exception is pending.
 
-The similar is for `std::map<Key, Type>` and `v8::Object` for `Key` and
-`Value` types.
+Keep local handles in their original handle scope, even when stored in
+a C++ container. Use `v8pp::to_local(isolate, persistent)` to obtain a local
+from a `v8::Global<T>` in the current scope. To inspect an unknown value,
+first read a `v8::Local<v8::Value>` and check its type before using `As<T>()`.
 
-```c++
-std::vector<int> vector{ 1, 2, 3 };
-v8::Local<v8::Array> v8_vector = v8pp::to_v8(isolate, vector);
+## Binary data
 
-std::map<std::string, int> map{ { "a", 0 }, { "b", 1 } };
-v8::Local<v8::Object> v8_map = v8pp::to_v8(isolate, map);
+A byte vector produces an `ArrayBuffer`. A dynamic-extent `std::span<T>`
+produces the corresponding typed array. Both conversions copy the bytes.
 
-auto v = v8pp::from_v8<std::vector<int>>(isolate, v8_vector);
-auto m = v8pp::from_v8<std::map<std::string, int>>(isolate, v8_map);
+```cpp
+std::vector<uint8_t> bytes{ 10, 20, 30 };
+auto buffer = v8pp::to_v8(isolate, bytes);                      // ArrayBuffer
+auto typed = v8pp::to_v8(isolate, std::span<uint8_t>{ bytes }); // Uint8Array
+auto bytes_copy = v8pp::from_v8<std::vector<uint8_t>>(isolate, typed);
 ```
+
+Use a span of `float`, `double` or a signed or unsigned fixed-width integer
+of 8, 16, 32 or 64 bits. The element type must be unqualified. The 64-bit
+spans produce `BigInt64Array` and `BigUint64Array`. There is no reverse
+conversion to a borrowed span. Reading an `ArrayBufferView` into a byte
+vector copies only the view's byte range, even with a nonzero offset.
 
 ## Wrapped C++ objects
 
-[Wrapped](wrapping.md) C++ objects can be converted by pointer or by reference:
+Include [`<v8pp/class.hpp>`](../v8pp/class.hpp) and register the class with
+[`v8pp::class_`](wrapping.md) before converting its instances. For a raw
+pointer binding, a pointer and a reference to the same registered object
+lead back to the same JavaScript wrapper.
 
-```c++
-class MyClass {};
-
-v8pp::class_<MyClass> bind_MyClass(isolate);
-
-v8::Local<v8::Object> obj = v8pp::class_<MyClass>::create_object(isolate);
-
-MyClass* ptr = v8pp::from_v8<MyClass*>(isolate, obj);
-MyClass& ref = v8pp::from_v8<MyClass&>(isolate, obj);
-
-MyClass* none = v8pp::from_v8<MyClass*>(isolate, v8::Null(isolate)); // none == nullptr
-
-v8::Local<v8::Object> obj2 = v8pp::to_v8(isolate, ptr); // obj == obj2
-v8::Local<v8::Object> obj3 = v8pp::to_v8(isolate, ref); // obj == obj3
-
-MyClass unwrapped{};
-auto obj4 = v8pp::to_v8(isolate, &unwrapped); // obj4.IsEmpty() == true
+```cpp
+struct Item
+{
+    int count = 0;
+};
+v8pp::class_<Item> item(isolate);
+auto wrapper = v8pp::class_<Item>::create_object(isolate);
+Item* ptr = v8pp::from_v8<Item*>(isolate, wrapper);
+Item& ref = v8pp::from_v8<Item&>(isolate, wrapper);
+auto same = v8pp::to_v8(isolate, ptr); // same->StrictEquals(wrapper) and ptr == &ref
 ```
 
-An invalid wrapped reference, such as `from_v8<MyClass&>` on a plain JavaScript
-object, throws `std::runtime_error`.
+An unrelated JavaScript object yields `nullptr` for `Item*` and throws
+`std::runtime_error` for `Item&`. Converting a pointer with no live wrapper
+to JavaScript returns an empty handle. Keep the wrapper and its native
+object alive for as long as you use the pointer or reference.
+
+For a class registered with `v8pp::shared_ptr_traits`, read a
+`std::shared_ptr<T>` to share ownership. A failed unwrap yields an empty
+shared pointer.
 
 ## User-defined types
 
-A `v8pp::convert` template may be specialized to allow conversion from/to
-V8 values for user defined types that have not been wrapped with `v8pp::class_`
+For a value type, specialize `v8pp::convert<T>` and opt out of class
+wrapping with `v8pp::is_wrapped_class<T>`. Define both specializations
+before the first use, including callback registration. This example
+represents a three-component vector as a fixed-length JavaScript array.
 
-Such a specialization of `v8pp::convert` template should have following
-conversion functions:
-
-```c++
-// Generic convertor
-template<typename T>
-struct convert
-{
-    // C++ return type for v8pp::from_v8() function
-	using from_type = T;
-
-	// V8 return type for v8pp::to_v8() function
-	using to_type = v8::Local<v8::Value>;
-
-	// Is V8 value valid to convert from?
-	static bool is_valid(v8::Isolate* isolate, v8::Local<v8::Value> value);
-
-	// Convert V8 value to C++
-	static from_type from_v8(v8::Isolate* isolate, v8::Local<v8::Value> value);
-
-	// Convert C++ value to V8
-	static to_type to_v8(v8::Isolate* isolate, T const& value);
-};
-```
-
-For value types, specialize `v8pp::is_wrapped_class` so callback argument
-conversion and overload selection also use the custom converter. This example
-uses the `std::array` converter for checked element access.
-
-```c++
-struct Vector3
-{
-	float x, y, z;
-};
-
-template<>
-struct v8pp::is_wrapped_class<Vector3> : std::false_type {};
-
-template<>
-struct v8pp::convert<Vector3>
-{
-	using from_type = Vector3;
-	using to_type = v8::Local<v8::Array>;
-
-	static bool is_valid(v8::Isolate*, v8::Local<v8::Value> value)
-	{
-		return !value.IsEmpty() && value->IsArray()
-			&& value.As<v8::Array>()->Length() == 3;
-	}
-
-	static from_type from_v8(v8::Isolate* isolate, v8::Local<v8::Value> value)
-	{
-		if (!is_valid(isolate, value))
-		{
-			throw std::invalid_argument("expected [x, y, z] array");
-		}
-
-		auto const items = v8pp::from_v8<std::array<float, 3>>(isolate, value);
-		return { items[0], items[1], items[2] };
-	}
-
-	static to_type to_v8(v8::Isolate* isolate, Vector3 const& value)
-	{
-		return v8pp::to_v8(isolate, std::array<float, 3>{ value.x, value.y, value.z });
-	}
-};
-
-v8::Local<v8::Array> vec3_js = v8pp::to_v8(isolate, Vector3{ 1, 2, 3 });
-Vector3 vec3 = v8pp::from_v8<Vector3>(isolate, vec3_js); // == { 1, 2, 3 }
-
-```
-
-
-The same approach works for a class template with numeric components.
-
-```c++
+```cpp
 template<typename T>
 struct Vector3
 {
-	T x, y, z;
+    T x, y, z;
 };
 
 template<typename T>
-struct v8pp::is_wrapped_class<Vector3<T>> : std::false_type {};
+struct v8pp::is_wrapped_class<Vector3<T>> : std::false_type
+{
+};
 
 template<typename T>
 struct v8pp::convert<Vector3<T>>
 {
-	using from_type = Vector3<T>;
-	using to_type = v8::Local<v8::Array>;
+    using from_type = Vector3<T>;
+    using to_type = v8::Local<v8::Array>;
 
-	static bool is_valid(v8::Isolate*, v8::Local<v8::Value> value)
-	{
-		return !value.IsEmpty() && value->IsArray()
-			&& value.As<v8::Array>()->Length() == 3;
-	}
+    static bool is_valid(v8::Isolate*, v8::Local<v8::Value> value)
+    {
+        return !value.IsEmpty() && value->IsArray()
+            && value.As<v8::Array>()->Length() == 3;
+    }
 
-	static from_type from_v8(v8::Isolate* isolate, v8::Local<v8::Value> value)
-	{
-		if (!is_valid(isolate, value))
-		{
-			throw std::invalid_argument("expected [x, y, z] array");
-		}
+    static from_type from_v8(v8::Isolate* isolate, v8::Local<v8::Value> value)
+    {
+        if (!is_valid(isolate, value))
+        {
+            throw std::invalid_argument("expected [x, y, z] array");
+        }
 
-		auto const items = v8pp::from_v8<std::array<T, 3>>(isolate, value);
-		return { items[0], items[1], items[2] };
-	}
+        auto const items = v8pp::from_v8<std::array<T, 3>>(isolate, value);
+        return { items[0], items[1], items[2] };
+    }
 
-	static to_type to_v8(v8::Isolate* isolate, Vector3<T> const& value)
-	{
-		return v8pp::to_v8(isolate, std::array<T, 3>{ value.x, value.y, value.z });
-	}
+    static to_type to_v8(v8::Isolate* isolate, Vector3<T> const& value)
+    {
+        return v8pp::to_v8(isolate, std::array<T, 3>{ value.x, value.y, value.z });
+    }
 };
-
-v8::Local<v8::Array> vec3_js = v8pp::to_v8(isolate, Vector3<int>{ 1, 2, 3 });
-Vector3<int> vec3 = v8pp::from_v8<Vector3<int>>(isolate, vec3_js); // == { 1, 2, 3 }
 ```
+
+Use the converter in the same way as a built-in one.
+
+```cpp
+auto coordinates = v8pp::to_v8(isolate, Vector3<int>{ 1, 2, 3 });
+auto point = v8pp::from_v8<Vector3<int>>(isolate, coordinates);
+```
+
+If a specialization omits `try_from_v8`, v8pp checks `is_valid` and then
+calls `from_v8`. Here the initial check verifies the shape. The
+`std::array` converter validates each component and can still throw.

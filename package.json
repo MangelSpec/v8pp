@@ -1,21 +1,20 @@
 {
   "name": "v8pp",
   "version": "2.1.1",
-  "description": "C++ bindings for V8",
-  "keywords": [ "V8", "native", "addon", "module", "bindings" ],
+  "description": "C++23 bindings for the V8 JavaScript engine",
+  "keywords": [ "V8", "C++23", "native", "addon", "module", "bindings" ],
   "engines": { "node": ">=8.0.0" },
   "main": "include_dirs.js",
-  "repository": { "type": "git", "url": "git://github.com/pmed/v8pp.git" },
+  "repository": { "type": "git", "url": "git+https://github.com/MangelSpec/v8pp.git" },
   "author": "Pavel Medvedev <pmedvedev@gmail.com>",
   "license": "BSL-1.0",
-  "bugs": { "url": "https://github.com/pmed/v8pp/issues"  },
-  "homepage": "https://github.com/pmed/v8pp#readme",
+  "homepage": "https://github.com/MangelSpec/v8pp/tree/c++23#readme",
   "files": [
     "docs/CMakeLists.txt", "docs/Doxyfile.in", "docs/addons.md", "docs/config.md", "docs/context.md",
     "docs/convert.md", "docs/cpp-style.md", "docs/exceptions.md", "docs/index.md", "docs/plugins.md",
-    "docs/utilities.md", "docs/wrapping.md",
+    "docs/quickstart.md", "docs/utilities.md", "docs/wrapping.md",
     "examples/*.hpp", "examples/*.gypi", "examples/*/binding.gyp", "examples/*/*.cc", "examples/*/*.h", "examples/*/*.js",
     "cmake/ConfigHeader.cmake", "v8pp/config.hpp.in", "v8pp/*.hpp", "v8pp/*.ipp", "v8pp/*.cpp", "include_dirs.js",
-    "COPYING", "LICENSE_1_0.txt", "README.md"
+    "COPYING", "LICENSE_1_0.txt", "LICENSE.vu8.txt", "README.md"
   ]
 }

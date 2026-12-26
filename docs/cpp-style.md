@@ -81,23 +81,51 @@ and Premake scaffolding have no counterpart in this library.
   destroying or move-assigning over an owning context. Final disposal during native
   dispatch is rejected. An exception escaping either operation terminates the process.
 
+## Choosing a test group
+
+Start with a [test build](config.md#build-and-test). Select the groups that
+exercise the changed behavior and check a caller that uses the public headers.
+This example checks method dispatch and stale receivers.
+
+```console
+out/release/v8pp_test --version --test test_class --test test_overload
+```
+
+| What changed | Relevant groups |
+| --- | --- |
+| Arguments, results and exception identity | `test_convert`, `test_call_from_v8`, `test_call_v8`, `test_throw_ex` |
+| Functions, overloads and numeric fast calls | `test_function`, `test_overload`, `test_fast_api` |
+| Modules, fields and property descriptors | `test_module`, `test_property`, `test_object`, `test_class` |
+| Raw and shared wrappers, reentrant cleanup | `test_ptr_traits`, `test_class`, `test_gc_stress`, `test_adversarial` |
+| Contexts, stores and isolate access | `test_context`, `test_context_store`, `test_thread_safety` |
+| Symbols, iteration and promises | `test_symbol`, `test_promise` |
+| JSON, type information and utility helpers | `test_json`, `test_type_info`, `test_utility` |
+
+For changes to shared implementation headers, exercise compiled and
+[header-only builds](config.md#header-only-mode). For module loading, run
+the [plugin scripts](plugins.md#running-the-sample-plugins) with shared V8.
+
 ## Review and performance checks
 
 Format with the repository's [clang-format configuration](../.clang-format) and use the
-[clang-tidy profile](../.clang-tidy) on an owned translation unit that instantiates the
-changed code. Generate a Ninja compilation database with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`.
-For example, with tests and benchmarks enabled in a Release build:
+[clang-tidy profile](../.clang-tidy) on a translation unit that instantiates the
+changed code. For a configured Ninja Release build with tests enabled,
+run the following from the repository root.
 
 ```console
+cmake -S . -B out/release -DBUILD_BENCHMARKS=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 clang-format-19 --dry-run --Werror v8pp/class.hpp test/test_class.cpp
 clang-tidy -p out/release test/test_class.cpp
 cmake --build out/release --target v8pp_header_checks v8pp_test v8pp_bench
 ctest --test-dir out/release --output-on-failure --no-tests=error
+out/release/v8pp_bench --numeric-calls
 out/release/v8pp_bench --property-scale 10000 mixed shuffled fast-member
 out/release/v8pp_bench --binding-scale 10000 mixed shuffled value shared getter
 ```
 
 Use a current clang-tidy. Check its compile arguments before interpreting diagnostics.
+If clang-tidy parses an MSVC compilation database in an older language mode,
+pass `--extra-arg=/std:c++latest` and check that it recognizes C++23 syntax.
 Keep any necessary exception local to a single diagnostic and explain the invariant.
 The standalone header targets build without a PCH or unity build. Windows also checks
 the include order with and without pre-existing Windows macros.
@@ -109,10 +137,16 @@ registrations, inherited receivers, child wrappers and both population sizes. In
 dispatch counters separately with `V8PP_ENABLE_DISPATCH_DIAGNOSTICS=ON`. Investigate
 repeatable slowdowns before accepting a change. Keep counters off for timings.
 
+Use `--numeric-calls` to compare an ordinary callback, `fast_fn` and
+[`wrap_fast_function`](wrapping.md#opting-in-to-numeric-fast-calls).
+The benchmark rotates the call order and verifies the native invocation
+count and checksum. A diagnostic build reports checked and optimized
+entries separately. A successful call alone cannot tell you which path V8 used.
+
 Use `--binding-scale` to compare `var`, `getter`, `fast` and `snapshot` on the same
 population. Choose `value` or `label` and `raw` or `shared`. The CSV separates the first
 pass from warmed reads. `wrap_ms` includes native construction and filling the JavaScript
 array. `heap_delta_bytes` measures the change in live V8 heap size after collection and
 excludes native storage. To estimate when a snapshot pays for itself, divide the extra
 wrapping time per object by the time saved per read, using the same units. Check that
-[snapshot semantics](wrapping.md) suit the property before switching.
+[snapshot semantics](wrapping.md#fields-and-properties) suit the property before switching.

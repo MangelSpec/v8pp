@@ -1,42 +1,65 @@
 # Wrapping C++ code
 
-V8 library uses `v8::ObjectTemplate` to bind C++ objects into JavaScript
-and `v8::FunctionTemplate` to call C++ functions from JavaScript.
+Start with an entered [`v8pp::context`](context.md) called `ctx`, its
+`isolate` and an active `v8::HandleScope`. Include the headers for the
+standard library types you use.
+If your host already manages the V8 context, use the same templates and
+publish the resulting functions or objects on your own global object.
 
 ## Wrapping C++ functions
 
-To create a new `v8::FunctionTemplate` for an arbitrary C++ function `func`
-use `v8pp::wrap_function_template(isolate, func)`.
+Use `ctx.function` for a global function, `module::function` for a group
+of related functions and `class_::function` for a method. The binding
+[converts](convert.md) each JavaScript argument to its C++ parameter type
+and the result back to JavaScript. A `void` function returns `undefined`.
 
-When a function generated from such a function template is being invoked in
-JavaScript, all function arguments will be converted from `v8::Value`s to
-corresponding C++ values. Then the C++ function `func` will be called and its
-return type would be converted back to `v8::Value`. For the C++ function
-that returns `void` a `v8::Undefined` will be returned.
-
-The binding translates a C++ exception into a JavaScript error. If JavaScript
-has already thrown during the call, the original exception propagates instead.
-
-Use `v8pp::wrap_function(isolate, name, func)` to create a `v8::Function`.
-Pass an empty `std::string_view` for an anonymous function.
-
-```c++
-// C++ code
-auto f = [](int x) { return x * 2; };
-
-v8::Isolate* isolate = v8::Isolate::GetCurrent();
-
-auto v8_fun = v8pp::wrap_function(isolate, "f", f);
-if (!v8pp::set_option(isolate, isolate->GetCurrentContext()->Global(), "v8_fun", v8_fun))
-{
-	throw std::runtime_error("Could not publish v8_fun");
-}
+```cpp
+ctx.function("square", [](double x) { return x * x; });
 ```
 
 ```js
-// JavaScript code
-var r = v8_fun(2); // 4
+square(1.5); // 2.25
 ```
+
+For direct V8 integration, [`<v8pp/function.hpp>`](../v8pp/function.hpp)
+provides `wrap_function_template(isolate, callable)` for a
+`v8::FunctionTemplate` and `wrap_function(isolate, name, callable)` for a
+`v8::Function` in the current context. Use an empty name for an anonymous
+function. Check for an empty result and [JavaScript exceptions](exceptions.md)
+before using it. To call a JavaScript function from C++, see [`call_v8`](utilities.md#functions).
+
+### Overloads and defaults
+
+Pass `v8pp::defaults` after a single callable to supply trailing arguments.
+Within an overload set, use `v8pp::with_defaults` to attach defaults to
+one candidate. Omitted arguments and explicit `undefined` both use the
+corresponding default.
+
+```cpp
+ctx.function("scale", [](double x, double factor) { return x * factor; }, v8pp::defaults(2.0));
+
+ctx.function("combine",
+    v8pp::with_defaults([](double x, double y) { return x + y; }, v8pp::defaults(10.0)),
+    [](std::string const& text) { return text + text; });
+```
+
+```js
+scale(6);              // 12
+combine(5, undefined); // 15
+combine(3, 4);         // 7
+combine("ab");         // "abab"
+```
+
+At runtime v8pp tries candidates in registration order. Put narrower
+matches first. For example, `int` and `double` can both accept a JavaScript
+`Number`. A conversion mismatch can select a later candidate. An exception
+from the chosen function or a JavaScript getter stops dispatch.
+
+When the C++ name itself is overloaded, select a pointer at compile time
+with `v8pp::overload<int(int)>(&compute)` for a free function or
+`v8pp::overload<int (Calculator::*)(int)>(&Calculator::compute)` for a
+member. See the [overload tests](../test/test_overload.cpp) for both
+arity and type selection.
 
 ### Opting in to numeric fast calls
 
@@ -46,17 +69,19 @@ return one of those types. **The function must never enter V8**, including
 indirectly through another callback, allocation on the JavaScript heap,
 cleanup or a destructor. Use `context::function` for general callbacks.
 
-```c++
+```cpp
 uint32_t next_index(uint32_t index, uint32_t step) noexcept
 {
     return index + step;
 }
 
-// In the entered context and a live handle scope
-auto next = v8pp::wrap_fast_function<&next_index>(ctx.isolate(), "next");
-if (!next.IsEmpty())
+void bind_next(v8pp::context& ctx)
 {
-    ctx.value("next", next);
+    auto next = v8pp::wrap_fast_function<&next_index>(ctx.isolate(), "next");
+    if (!next.IsEmpty())
+    {
+        ctx.value("next", next);
+    }
 }
 ```
 
@@ -86,23 +111,41 @@ entry V8 actually selected.
 
 ## Wrapping C++ objects
 
-### v8pp::module
+### Modules
 
-Class `v8pp::module` in a [`v8pp/module.hpp`](../v8pp/module.hpp) header file
-is a thin wrapper that constructs a `v8::ObjectTemplate`. This class also has
-a constructor to re-use an existing `v8::ObjectTemplate` instance.
+A [`v8pp::module`](../v8pp/module.hpp) holds a local `v8::ObjectTemplate`.
+Build it and create the instance in the same handle scope. `ctx.module`
+publishes an instance on the global object. Use `new_instance()` directly
+when returning a module from a [plugin](plugins.md).
 
-The `v8pp::module` class contains functions that allows binding to V8 for other
-`v8pp::modules`, C++ functions, lambdas, global variables, and classes wrapped
-with `v8pp::class_` template.
+```cpp
+void bind_audio(v8pp::context& ctx, double& gain)
+{
+    auto* isolate = ctx.isolate();
+    v8pp::module channel(isolate);
+    channel.var("gain", gain)
+        .var("current", std::as_const(gain))
+        .function("apply", [&gain](double sample) { return sample * gain; });
 
-The bindings return a reference to the `v8pp::module` for chaining. Keep `x`
-alive for as long as JavaScript can access the variable and the lambda capturing it.
-Use `module.var("current", std::as_const(x))` to expose a read-only view of `x`.
-JavaScript sees later C++ changes, and strict-mode writes throw a `TypeError`.
-For pointer variables, const applies to the pointer itself. The pointee can
-still change. A C-string pointer must keep pointing to valid, non-null,
-null-terminated storage whenever JavaScript reads it.
+    v8pp::module audio(isolate);
+    audio.submodule("channel", channel).const_("unity", 1.0);
+    ctx.module("audio", audio);
+}
+```
+
+Keep the caller's `gain` alive for as long as JavaScript can access
+either the variable or the lambda that captures it.
+
+```js
+audio.channel.gain = audio.unity / 2;
+audio.channel.current;     // 0.5
+audio.channel.apply(0.8);  // 0.4
+```
+
+`std::as_const(gain)` exposes a live, read-only view. Strict-mode writes
+throw a `TypeError`. For a pointer variable, const applies to the pointer.
+The pointee can still change. A C-string pointer must refer to valid,
+non-null, null-terminated storage whenever JavaScript reads it.
 
 `var` borrows addressable storage. Do not bind a bit-field or a reference
 produced by a conversion that creates temporary storage. For a bit-field,
@@ -111,47 +154,12 @@ and keep `flags` alive. Const variables always expose reads only, including
 proxy types with a const-qualified assignment operator. Use `property` with
 an explicit setter to expose writes through such a proxy.
 
-```c++
-// C++ code
-v8::Isolate* isolate = v8::Isolate::GetCurrent();
+### Fields and properties
 
-int x = 1;
-auto fun = [](float a, float b) { return a + b; };
-
-v8pp::module module(isolate), submodule(isolate);
-
-submodule
-	.var("x", x)            // bind C++ variable x
-	.function("f", fun)     // bind C++ function
-	.function("g", [&x](int y) { return x + y; })
-	;
-
-module
-	.submodule("sub", submodule) // bind submodule
-	.const_("PI", 3.1415926);    // bind constant
-
-if (!v8pp::set_option(isolate, isolate->GetCurrentContext()->Global(), "module", module.new_instance()))
-{
-	throw std::runtime_error("Could not publish module");
-}
-```
-
-```js
-// JavaScript after bindings above
-
-module.sub.x += 2; // x becomes 3 in C++
-var y = module.sub.f(module.sub.x, module.PI); // call C++ function fun(3, 3.1415926)
-var z = module.sub.g(1); // call C++ anonymous lambda, returns x+1
-```
-
-
-### v8pp::class_
-
-A class template in [`v8pp/class.hpp`](../v8pp/class.hpp) is used to register
-a wrapped C++ class in `v8pp` and to bind the class members into V8.
-
-Use `function(name, callable)` for a member function, static function, free
-function or lambda. Choose how to expose a value based on when it can change.
+Use [`v8pp::class_<T>`](../v8pp/class.hpp) to register a native type on an
+isolate. Set up its constructor, fields and methods before publishing it.
+The [counter example](../README.md#a-live-field-and-a-snapshot) shows how
+to expose a live member and its initial value together.
 
 | Binding | When v8pp reads the value | Where JavaScript finds it |
 | --- | --- | --- |
@@ -165,8 +173,11 @@ function or lambda. Choose how to expose a value based on when it can change.
 A `const` data member bound with `class_::var` has no setter. Strict-mode
 assignment throws a `TypeError`, including on a derived instance. V8 12.9
 and newer expose ordinary class fields and typed properties as JavaScript
-accessors. Earlier versions use native accessors for `var` and untagged
-`property` bindings, so their descriptors can look different.
+accessors. On those versions, `class_::property` rejects direct callbacks
+that take `v8::PropertyCallbackInfo`. Use a typed getter and setter like
+the [temperature conversion below](#inheritance). Earlier V8 versions use
+native accessors for `var` and untagged `property` bindings, so their
+descriptors can look different.
 
 A snapshot from `const_property` is enumerable, read-only and non-configurable.
 It appears in `Object.keys(instance)`. An object stored as the value can still
@@ -184,146 +195,134 @@ A retained wrapper still holds its snapshots after retirement.
 `v8pp::cleanup(isolate)` revokes callbacks across the isolate. Registering
 the class again does not reactivate old callbacks.
 
-`v8pp::fast_fn` tags a function pointer at compile time. For example, a
-property can use `v8pp::fast_fn<&Y::fun>` as its getter. Even when the
-signature is Fast API compatible, v8pp currently uses checked callbacks
-to validate receivers and enforce revocation.
+### Inheritance
 
-```c++
-// C++ code
-struct X
+Register the base type first and use the same pointer traits for both
+classes. `inherit<Base>()` exposes the base bindings to the derived
+wrapper. A property can translate between the two languages on every
+read and write.
+
+```cpp
+struct Reading
 {
-	bool b;
-	int c;
-	X(bool value) : b(value), c(0) {}
+    double value;
 };
 
-struct Y : X
+struct Thermometer : Reading
 {
-	Y(int v, bool u) : X(u), var(v) {}
-	int var;
-	int fun() const { return var * 2;}
-	int get() const { return var; }
-	void set(int x) { var = x; } 
+    explicit Thermometer(double start) : Reading{ start } {}
+    double fahrenheit() const { return value * 1.8 + 32; }
+    void set_fahrenheit(double f) { value = (f - 32) / 1.8; }
 };
 
-static void ext_fun(v8::FunctionCallbackInfo<v8::Value> const& args)
+v8pp::class_<Reading> reading(isolate);
+reading.var("celsius", &Reading::value);
+
+v8pp::class_<Thermometer> thermometer(isolate);
+thermometer.ctor<double>()
+    .inherit<Reading>()
+    .const_property("initial", &Reading::value)
+    .property("fahrenheit", &Thermometer::fahrenheit, &Thermometer::set_fahrenheit);
+v8pp::class_<Thermometer>::extend(isolate).const_("unit", "C");
+thermometer.static_("absoluteZero", -273.15, true);
+ctx.class_("Thermometer", thermometer);
+```
+
+```js
+const t = new Thermometer(20);
+t.fahrenheit;             // 68
+t.fahrenheit = 32;
+t.celsius;                // 0
+t.initial;                // 20
+t.unit;                   // "C"
+Thermometer.absoluteZero; // -273.15
+```
+
+`extend` accesses the existing registration. Finish adding prototype
+members before `static_` creates the JavaScript constructor. Its final
+`true` makes the static property read-only. For overloaded constructors,
+pass factories to `ctor` that return `T*` or `std::shared_ptr<T>` to match
+the selected traits. Factories also accept [defaults](#overloads-and-defaults).
+
+`v8pp::fast_fn` tags a function pointer at compile time. For example,
+`v8pp::fast_fn<&Thermometer::fahrenheit>` can be a read-only getter.
+These callbacks still validate the receiver and check for revocation.
+The [numeric fast-call API](#opting-in-to-numeric-fast-calls) is separate.
+
+### Native object ownership
+
+Register the class before wrapping an object. Choose the operation based
+on who should release the native storage.
+
+| With `v8pp::class_<T>` and the default raw pointer traits | Who owns the object |
+| --- | --- |
+| `reference_external(isolate, ptr)` | The host. Call `unreference_external(isolate, ptr)` before destroying a still-registered object. |
+| `import_external(isolate, ptr)` | The host until wrapping succeeds, then the binding. Use an allocation compatible with the registered deleter. |
+| `create_object(isolate, args...)` | The binding constructs the object and takes responsibility for it. |
+
+For a raw pointer import, release the caller's owner only after obtaining
+a nonempty wrapper. Publishing the wrapper on a global is a separate step.
+This example uses the default `delete` deleter and the `Reading` registration
+above.
+
+```cpp
+auto value = std::make_unique<Reading>(Reading{ 18.5 });
+auto wrapper = v8pp::class_<Reading>::import_external(isolate, value.get());
+if (!wrapper.IsEmpty())
 {
-	Y* self = v8pp::class_<Y>::unwrap_object(args.GetIsolate(), args.This());
-	if (self) args.GetReturnValue().Set(self->b);
-	else args.GetReturnValue().Set(args[0]);
-}
-
-// bind class X
-v8pp::class_<X> X_class(isolate);
-X_class
-	// specify X constructor signature
-	.ctor<bool>()
-	// bind class member variable
-	.var("b", &X::b)
-	// set a constant on the prototype
-	.const_("str", "abc");
-
-// Extend the prototype before static_ creates the JavaScript constructor.
-v8pp::class_<X>::extend(isolate).var("c", &X::c);
-X_class
-	// set static property
-	.static_("A", 1)
-	// set static const property
-	.static_("B", 42, true)
-	;
-
-// Bind class Y
-v8pp::class_<Y> Y_class(isolate);
-Y_class
-	// specify Y constructor signature
-	.ctor<int, bool>()
-	// inherit bindings from base class
-	.inherit<X>()
-	// expose the current value and a snapshot of the same field
-	.var("current", &Y::var)
-	.const_property("initial", &Y::var)
-	// bind member functions
-	.function("get", &Y::get)
-	.function("set", &Y::set)
-	// bind read-only property
-	.property("prop", &Y::fun)
-	// bind read-write property
-	.property("wprop", &Y::get, &Y::set)
-	// bind a static function
-	.function("ext_fun", &ext_fun)
-	;
-
-// Register both classes before publishing the module instance.
-v8pp::module module(isolate);
-module.class_("X", X_class);
-module.class_("Y", Y_class);
-if (!v8pp::set_option(isolate, isolate->GetCurrentContext()->Global(), "module", module.new_instance()))
-{
-	throw std::runtime_error("Could not publish classes");
+    value.release();
+    ctx.value("outdoor", wrapper);
 }
 ```
 
-```javascript
-// Use bindings in JavaScript 
-var x = new module.X(true);
-assert(x.b == true);
-assert(x.c === 0);
-assert(x.str == "abc");
-// static property
-assert(x.A === undefined);
-assert(module.X.A === 1);
-module.X.A = 2;
-assert(module.X.A === 2);
-// static const property
-assert(x.B === undefined);
-assert(module.X.B === 42);
-module.X.B = 123;
-assert(module.X.B === 42);
+For shared ownership use `v8pp::shared_class<T>`, an alias for
+`v8pp::class_<T, v8pp::shared_ptr_traits>`. Pass a `std::shared_ptr<T>`.
+The registration keeps a strong reference, including for `reference_external`.
+Removing the wrapper releases the binding's reference. Other shared owners
+can keep the object alive.
 
-var y = new module.Y(10, false);
-assert(y.b == false);
-assert(y.get() == 10);
-assert(y.current === 10 && y.initial === 10);
-assert(y.prop == 20);
-y.set(11);
-assert(y.get() == 11);
-assert(y.wprop == 11);
-y.wprop = 12;
-assert(y.get() == 12);
-assert(y.current === 12 && y.initial === 10);
-assert(Object.keys(y).includes("initial"));
-assert(y.ext_fun() == y.b);
-assert(module.Y.ext_fun(100) == 100);
-```
+Use `find_object` to look up an existing wrapper and `unwrap_object` to get
+the native pointer. Check for an empty handle or null pointer respectively.
+A `class_` instance borrows its registration. Stop using it after `destroy`
+or isolate-wide [cleanup](context.md#disposing-a-borrowed-isolate).
 
 ### Auto-wrapping objects
 
-A wrapped object would be created automatically if `class_<T>.auto_wrap_objects(bool auto_wrap = true)`
-has been called for the class binding. This feature allows immediately to use
-in JavaScript an object that was created in C++ code:
+Enable `auto_wrap_objects()` for a copyable class returned by value.
+If there is no registered wrapper for the object, v8pp wraps a copy.
+Use explicit registration when JavaScript must share a particular native
+instance.
 
-```c++
-// C++ code
-struct X
+### Symbols and iteration
+
+This factory returns a collection by value. The wrapper supplies
+`Symbol.toStringTag`, `Symbol.toPrimitive` and `Symbol.iterator`.
+
+```cpp
+struct Samples
 {
-	int x;
-	explicit X(int x) : x(x) {}
+    std::vector<double> values;
+    auto begin() const { return values.begin(); }
+    auto end() const { return values.end(); }
 };
 
-v8pp::class_<X> X_class(isolate);
-X_class
-	.ctor<int>()
-	.auto_wrap_objects(true)
-	.var("x", &X::x)
-	;
-
-context.class_("X", X_class);
-context.function("makeX", [](int x) { return X(x); });
+v8pp::class_<Samples> samples(isolate);
+samples.auto_wrap_objects()
+    .to_string_tag("Samples")
+    .to_primitive([](Samples const& s, std::string_view) { return s.values.size(); })
+    .iterable(&Samples::begin, &Samples::end);
+ctx.function("measure", [] { return Samples{ { 20.0, 21.0 } }; });
 ```
 
-```javascript
-// JavaScript after bindings above
-obj = makeX(123);
-assert(obj.x == 123);
+```js
+const batch = measure();
+Object.prototype.toString.call(batch); // "[object Samples]"
+Number(batch);                         // 2
+[...batch];                            // [20, 21]
 ```
+
+The primitive conversion receives a hint (`"number"`, `"string"` or
+`"default"`). Iteration also supports `for...of` and `Array.from`.
+Keep the native iterators valid until iteration finishes. For a detached
+array of converted elements, [map a range](convert.md#mapping-ranges)
+instead.
