@@ -51,6 +51,11 @@ and Premake scaffolding have no counterpart in this library.
   `ToLocal`, `FromMaybe` or an explicit check when failure is possible. Use checked extraction
   only when the operation is guaranteed to succeed. Mark results `[[nodiscard]]` when
   discarding them is always a bug. Fluent calls and deliberate probes may ignore results.
+- Binding guards check explicit conversion results before invocation. Native parameter
+  construction occurs inside the C++ call expression. If a copy/move constructor or implicit
+  conversion raises a JavaScript exception and invocation must stop, it must also throw a
+  C++ exception. `ThrowException` alone does not unwind C++; callback boundaries preserve
+  the pending JavaScript exception during native unwinding.
 
 ## Isolates and cleanup
 
