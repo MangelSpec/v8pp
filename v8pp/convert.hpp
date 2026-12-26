@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -158,13 +159,14 @@ inline void checked_property(v8::Maybe<bool> result)
 	}
 }
 
-// Small arrays use stack roots. Buffer at most 1 MiB of handles before
-// streaming own properties, so bulk creation never requests an unbounded backing store.
+// Bound temporary roots and individual V8 backing store requests. Only dense
+// containers know the exact output length before the first conversion.
 class array_builder
 {
 public:
 	static constexpr uint32_t max_size = (std::numeric_limits<uint32_t>::max)();
 	static constexpr std::size_t buffered_capacity = 1024 * 1024 / sizeof(v8::Local<v8::Value>);
+	static constexpr std::size_t dense_capacity = 16 * 1024 * 1024 / sizeof(v8::Local<v8::Value>);
 
 	explicit array_builder(v8::Isolate* isolate)
 		: isolate_(isolate)
@@ -204,6 +206,37 @@ public:
 		if (count > elements_.size())
 		{
 			reserved_capacity_ = count < buffered_capacity ? count : buffered_capacity;
+		}
+	}
+
+	// Each input produces one checked value. Run conversions outside V8's array
+	// constructor so scripts in custom converters keep their microtask checkpoints.
+	template<typename T, typename Project>
+	void append_dense(T* data, std::size_t count, Project const& project)
+	{
+		if (failed())
+		{
+			return;
+		}
+		auto const buffered = (std::min)(count, dense_capacity);
+		auto* output = elements_.data();
+		if (buffered > elements_.size())
+		{
+			overflow_.resize(buffered);
+			output = overflow_.data();
+		}
+		for (std::size_t i = 0; i < buffered; ++i)
+		{
+			output[i] = project(data[i]);
+			if (failed())
+			{
+				return;
+			}
+		}
+		size_ = static_cast<uint32_t>(buffered);
+		if (size_ < count)
+		{
+			append_contiguous(data + size_, count - size_, project);
 		}
 	}
 
@@ -354,7 +387,6 @@ v8::Local<v8::Array> container_to_array(v8::Isolate* isolate, Container const& v
 	}
 
 	auto const count = static_cast<std::size_t>(size);
-	elements.reserve_hint(count);
 	auto const project = [isolate, &elements](auto&& raw) -> v8::Local<v8::Value>
 	{
 		using item_type = typename Container::value_type;
@@ -372,10 +404,11 @@ v8::Local<v8::Array> container_to_array(v8::Isolate* isolate, Container const& v
 
 	if constexpr (std::ranges::contiguous_range<Container const> && std::ranges::sized_range<Container const>)
 	{
-		elements.append_contiguous(std::ranges::data(value), count, project);
+		elements.append_dense(std::ranges::data(value), count, project);
 	}
 	else
 	{
+		elements.reserve_hint(count);
 		auto current = value.begin();
 		if (elements.failed())
 		{

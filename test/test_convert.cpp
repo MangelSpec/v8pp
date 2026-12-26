@@ -982,6 +982,85 @@ void test_convert_span(v8::Isolate* isolate)
 
 namespace {
 
+struct scripted_number
+{
+	v8pp::context* context = nullptr;
+	std::string_view source;
+};
+
+} // namespace
+
+template<>
+struct v8pp::convert<scripted_number> : v8pp::convert<int>
+{
+	static to_type to_v8(v8::Isolate* isolate, scripted_number const& item)
+	{
+		auto const fallback = convert<int>::to_v8(isolate, 0);
+		if (item.context)
+		{
+			auto const result = item.context->run_script(item.source);
+			if (!result.IsEmpty())
+			{
+				return result.As<v8::Number>();
+			}
+		}
+		// A converter may return a nonempty handle with a pending script exception.
+		return fallback;
+	}
+};
+
+namespace {
+
+void test_dense_arrays(v8pp::context& context)
+{
+	auto* isolate = context.isolate();
+	{
+		v8::HandleScope scope(isolate);
+		std::vector<scripted_number> input(v8pp::detail::array_builder::buffered_capacity + 1);
+		input[0] = { &context, "globalThis.arrayStep = 1; Promise.resolve().then(() => { arrayStep = 2; }); arrayStep" };
+		input[1] = { &context, "arrayStep" };
+		auto const values = v8pp::to_v8(isolate, input);
+		v8::Local<v8::Value> first, second;
+		check("large custom conversions preserve the JavaScript call boundary",
+			!values.IsEmpty() && values->Length() == input.size() && values->Get(context.impl(), 0).ToLocal(&first) &&
+				values->Get(context.impl(), 1).ToLocal(&second) && v8pp::from_v8<int>(isolate, first) == 1 &&
+				v8pp::from_v8<int>(isolate, second) == 2);
+
+		auto const error = v8::Object::New(isolate);
+		context.value("arrayError", error);
+		input[0] = input[1] = {};
+		input[128] = { &context, "throw arrayError" };
+		input[129] = { &context, "arrayStep = 3" };
+		{
+			v8::TryCatch caught(isolate);
+			auto const rejected = v8pp::to_v8(isolate, input);
+			check("dense conversion preserves the pending exception",
+				rejected.IsEmpty() && caught.HasCaught() && caught.Exception() == error);
+		}
+		check("dense conversion stops after a script exception", run_script<int>(context, "arrayStep") == 2);
+	}
+	{
+		v8::HandleScope scope(isolate);
+		std::vector<uint32_t> input(v8pp::detail::array_builder::dense_capacity + 2);
+		std::iota(input.begin(), input.end(), 0u);
+		input.front() = (std::numeric_limits<uint32_t>::max)();
+		auto const values = v8pp::to_v8(isolate, input);
+		check("buffered values and the streamed tail share one array", !values.IsEmpty() && values->Length() == input.size());
+		isolate->RequestGarbageCollectionForTesting(v8::Isolate::GarbageCollectionType::kFullGarbageCollection);
+		context.value("denseNumbers", values);
+		check("numeric conversion preserves unsigned values and order through the tail", run_script<bool>(context, R"(
+			((numbers) => {
+				delete globalThis.denseNumbers;
+				if (numbers[0] !== 0xffffffff) return false;
+				for (let i = 1; i < numbers.length; ++i) {
+					if (numbers[i] !== i) return false;
+				}
+				return true;
+			})(denseNumbers)
+		)"));
+	}
+}
+
 struct array_entry
 {
 	v8::Local<v8::Value> value;
@@ -1524,6 +1603,7 @@ void test_convert()
 	test_convert_chrono(isolate);
 	test_convert_arraybuffer(isolate);
 	test_convert_span(isolate);
+	test_dense_arrays(context);
 	test_iterator_arrays(isolate);
 	test_to_array(context);
 	test_conversion_failures(context);
