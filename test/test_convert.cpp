@@ -903,6 +903,8 @@ void test_convert_arraybuffer(v8::Isolate* isolate)
 		auto typed = v8::Uint8Array::New(ab.As<v8::ArrayBuffer>(), 0, 3);
 		auto view_result = v8pp::from_v8<std::vector<uint8_t>>(isolate, typed);
 		check("from Uint8Array", view_result == src);
+		auto slice = v8::DataView::New(ab, 1, 1);
+		check("DataView uses its own offset and length", v8pp::from_v8<std::vector<uint8_t>>(isolate, slice) == std::vector<uint8_t>{ 20 });
 	}
 
 	// Invalid input
@@ -974,9 +976,9 @@ void test_convert_span(v8::Isolate* isolate)
 		auto v8_val = v8pp::to_v8(isolate, sp);
 		data[0] = 999; // modify original
 		auto view = v8_val.As<v8::Int32Array>();
-		auto buffer = view->Buffer();
-		auto* buf_data = static_cast<int32_t*>(buffer->GetBackingStore()->Data());
-		check_eq("span copy semantics", buf_data[0], 10); // should still be 10
+		v8::Local<v8::Value> first;
+		check("span copy semantics",
+			view->Get(isolate->GetCurrentContext(), 0).ToLocal(&first) && v8pp::from_v8<int32_t>(isolate, first) == 10);
 	}
 }
 

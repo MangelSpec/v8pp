@@ -1616,27 +1616,16 @@ struct convert<std::vector<uint8_t>, void>
 			return std::nullopt;
 		}
 
-		v8::Local<v8::ArrayBuffer> buffer;
-		size_t offset = 0;
-		size_t length = 0;
-		if (value->IsArrayBufferView())
-		{
-			auto view = value.As<v8::ArrayBufferView>();
-			buffer = view->Buffer();
-			offset = view->ByteOffset();
-			length = view->ByteLength();
-		}
-		else
-		{
-			buffer = value.As<v8::ArrayBuffer>();
-			length = buffer->ByteLength();
-		}
+		auto const view = value->IsArrayBufferView() ? value.As<v8::ArrayBufferView>() : v8::Local<v8::ArrayBufferView>{};
+		auto const buffer = view.IsEmpty() ? value.As<v8::ArrayBuffer>() : detail::view_buffer(view);
+		size_t const length = view.IsEmpty() ? buffer->ByteLength() : view->ByteLength();
 
 		if (length == 0)
 		{
 			return from_type{};
 		}
 
+		size_t const offset = view.IsEmpty() ? 0 : view->ByteOffset();
 		auto const backing = buffer->GetBackingStore();
 		auto const* data = static_cast<uint8_t const*>(backing->Data()) + offset;
 		return std::vector<uint8_t>(data, data + length);

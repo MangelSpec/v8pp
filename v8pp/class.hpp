@@ -150,7 +150,7 @@ struct member_callbacks
 	v8::FunctionCallback explicit_receiver;
 	v8::CFunction const* optimized;
 
-	v8::Local<v8::Function> make_adapter(v8::Local<v8::Context> context, v8::Local<v8::Value> data) const;
+	v8::Local<v8::Function> make_adapter(v8::Isolate* isolate, v8::Local<v8::Context> context, v8::Local<v8::Value> data) const;
 #endif
 };
 
@@ -536,7 +536,7 @@ struct member_callback
 #ifdef V8PP_HAS_FAST_NUMERIC_CALLS
 	static double optimized(v8::Local<v8::Object>, v8::Local<v8::Value> receiver, v8::FastApiCallbackOptions& options)
 	{
-		auto* entry = static_cast<callback_group::record*>(aligned_pointer(options.data.As<v8::Object>(), 0));
+		auto* entry = static_cast<callback_group::record*>(aligned_pointer(callback_data_as<v8::Object>(options.data), 0));
 		if (entry && entry->live() && !entry->dispatch->first_pending)
 		{
 			native_dispatch_scope dispatch(options.isolate);
@@ -677,13 +677,12 @@ struct iterator_factory
 		try
 		{
 			native_dispatch_scope dispatch(isolate);
-			external_data::pin callback(args.Data());
+			auto const data = args.Data();
+			external_data::pin callback(data);
 			v8::Local<v8::Context> context = isolate->GetCurrentContext();
 			v8::Local<v8::Value> container;
-			if (!args.Data()
-					.As<v8::Object>()
-					->GetPrivate(context, v8::Private::ForApi(isolate, v8pp::to_v8_name(isolate, "v8pp.iterator.container")))
-					.ToLocal(&container))
+			auto const key = v8::Private::ForApi(isolate, v8pp::to_v8_name(isolate, "v8pp.iterator.container"));
+			if (!callback_data_as<v8::Object>(data)->GetPrivate(context, key).ToLocal(&container))
 			{
 				throw std::runtime_error("could not read native iterator container");
 			}

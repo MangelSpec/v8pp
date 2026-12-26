@@ -18,6 +18,27 @@
 
 namespace v8pp::detail {
 
+// V8 now exposes callback payloads as Data. Our registrations always use
+// values, and checked V8 builds require the intermediate Value cast.
+template<typename T>
+v8::Local<T> callback_data_as(v8::Local<v8::Data> data)
+{
+	return data.As<v8::Value>().As<T>();
+}
+
+template<typename View>
+auto view_buffer(v8::Local<View> view)
+{
+	if constexpr (requires { view->GetBuffer(); })
+	{
+		return view->GetBuffer();
+	}
+	else
+	{
+		return view->Buffer();
+	}
+}
+
 inline v8::Local<v8::Value> wrapper_prototype(v8::Local<v8::Object> object)
 {
 #if V8_MAJOR_VERSION > 14 || (V8_MAJOR_VERSION == 14 && V8_MINOR_VERSION >= 7)

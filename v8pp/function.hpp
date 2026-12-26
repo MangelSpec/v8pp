@@ -91,7 +91,7 @@ public:
 	class pin
 	{
 	public:
-		explicit pin(v8::Local<v8::Value> data) : record_(static_cast<record*>(aligned_pointer(data.As<v8::Object>(), 0)))
+		explicit pin(v8::Local<v8::Data> data) : record_(static_cast<record*>(aligned_pointer(callback_data_as<v8::Object>(data), 0)))
 		{
 			if (!record_ || !record_->live())
 			{
@@ -589,7 +589,7 @@ struct numeric_callback<FuncPtr, R (*)(Args...) noexcept>
 	{
 		// Optimized code can outlive cleanup. Never enter user code or drain a destructor
 		// on a retry. Every valid result is an integer, so NaN is a private retry signal.
-		auto* entry = static_cast<callback_group::record*>(aligned_pointer(options.data.As<v8::Object>(), 0));
+		auto* entry = static_cast<callback_group::record*>(aligned_pointer(callback_data_as<v8::Object>(options.data), 0));
 		if (!entry || !entry->live() || entry->dispatch->first_pending)
 		{
 			count_dispatch(&dispatch_counts::numeric_retries);

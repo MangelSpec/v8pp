@@ -90,7 +90,7 @@ void context::load_module(v8::FunctionCallbackInfo<v8::Value> const& args)
 			throw std::runtime_error("load_module: require module name string argument");
 		}
 
-		auto const id = args.Data().As<v8::BigInt>()->Uint64Value();
+		auto const id = detail::callback_data_as<v8::BigInt>(args.Data())->Uint64Value();
 		auto const find_context = [isolate, id]() -> context&
 		{
 			return callback_context(isolate, id, "require() called on destroyed context");
@@ -213,7 +213,7 @@ void context::run_file(v8::FunctionCallbackInfo<v8::Value> const& args)
 			throw std::runtime_error("run_file: require filename string argument");
 		}
 
-		auto const id = args.Data().As<v8::BigInt>()->Uint64Value();
+		auto const id = detail::callback_data_as<v8::BigInt>(args.Data())->Uint64Value();
 		result = callback_context(isolate, id, "run() called on destroyed context").run_file(filename);
 	}
 	catch (std::exception const& ex)
