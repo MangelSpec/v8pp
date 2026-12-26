@@ -447,6 +447,7 @@ void test_multiple_inheritance()
 	struct B
 	{
 		char b = 'B';
+		int const id = 17;
 		int x;
 		B() : x(2) {}
 		int g() { return x; }
@@ -472,7 +473,11 @@ void test_multiple_inheritance()
 	v8::HandleScope scope(isolate);
 
 	v8pp::class_<B, Traits> B_class(isolate);
-	B_class.var("xB", &B::x).function("zB", &B::z).function("g", &B::g).const_property("initialB", &B::x);
+	B_class.var("xB", &B::x)
+		.var("idB", &B::id, v8::SideEffectType::kHasNoSideEffect)
+		.function("zB", &B::z)
+		.function("g", &B::g)
+		.const_property("initialB", &B::x);
 
 	v8pp::class_<C, Traits> C_class(isolate);
 	C_class.template inherit<B>()
@@ -514,11 +519,36 @@ void test_multiple_inheritance()
 	context.value("d", wrapper);
 	check("indirect base adjustment for constants, fields and methods",
 		run_script<bool>(context, "d.xB = 42; d.initialB === 2 && d.g() === 42 && d.xA === 1 && d.xC === 3"));
+	check("an inherited const field rejects strict writes while the mutable field stays live", run_script<bool>(context, R"(
+		"use strict";
+		(() => {
+			if (d.idB !== 17 || Object.prototype.hasOwnProperty.call(d, "idB")) return false;
+			try { d.idB = 9; } catch (e) {
+				return e instanceof TypeError && d.idB === 17 && d.xB === 42 &&
+					!Object.prototype.hasOwnProperty.call(d, "idB");
+			}
+			return false;
+		})()
+	)"));
+#if V8_MAJOR_VERSION > 12 || (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION >= 9)
+	check("the const field is an enumerable, non-configurable getter without a setter", run_script<bool>(context, R"(
+		(() => {
+			for (let p = Object.getPrototypeOf(d); p; p = Object.getPrototypeOf(p)) {
+				const desc = Object.getOwnPropertyDescriptor(p, "idB");
+				if (desc) return typeof desc.get === "function" && desc.set === undefined && desc.enumerable && !desc.configurable;
+			}
+			return false;
+		})()
+	)"));
+#endif
 	auto derived = Binding::unwrap_object(isolate, wrapper);
 	auto base = v8pp::class_<B, Traits>::unwrap_object(isolate, wrapper);
 	check("unwrapping preserves the adjusted base address", derived && base && &*base == static_cast<B*>(&*derived));
 	Binding::destroy_object(isolate, derived);
 	check("retiring a derived wrapper invalidates inherited receivers", !v8pp::class_<B, Traits>::unwrap_object(isolate, wrapper));
+	check("a const field still needs a live receiver, while a snapshot survives", run_script<bool>(context, R"(
+		(() => { try { void d.idB; } catch (e) { return e instanceof Error && d.initialB === 2; } return false; })()
+	)"));
 	if constexpr (std::same_as<Traits, v8pp::shared_ptr_traits>)
 	{
 		std::weak_ptr<D> const lifetime = derived;

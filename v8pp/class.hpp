@@ -882,7 +882,7 @@ public:
 		return *this;
 	}
 
-	/// Set class member variable
+	/// Expose a live data member. Const members have no setter.
 	template<typename Attribute>
 	class_& var(std::string_view name, Attribute attribute, v8::SideEffectType getter_effect = v8::SideEffectType::kHasSideEffect)
 	{
@@ -891,8 +891,12 @@ public:
 		v8::HandleScope scope(isolate());
 
 		using attribute_type = typename detail::function_traits<Attribute>::template pointer_type<T>;
-		attribute_type attr = attribute;
+		using field_type = std::remove_reference_t<std::invoke_result_t<attribute_type, T&>>;
+		constexpr bool read_only = std::is_const_v<field_type>;
+		// Legacy SetAccessor needs ReadOnly as well to reject writes through a derived wrapper.
+		constexpr auto attributes = read_only ? v8::PropertyAttribute(v8::ReadOnly | v8::DontDelete) : v8::DontDelete;
 
+		attribute_type attr = attribute;
 		v8::Local<v8::Name> v8_name = v8pp::to_v8_name(isolate(), name);
 		v8::Local<v8::Value> data = detail::external_data::set(isolate(), attr, &class_info_.callbacks);
 #if V8_MAJOR_VERSION > 12 || (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION >= 9)
@@ -904,14 +908,22 @@ public:
 		// See: https://www.mail-archive.com/v8-dev@googlegroups.com/msg162125.html
 		auto getter_template = v8::FunctionTemplate::New(
 			isolate(), &member_get_fn<attribute_type>, data, v8::Local<v8::Signature>(), 0, v8::ConstructorBehavior::kThrow, getter_effect);
-		auto setter_template = v8::FunctionTemplate::New(isolate(), &member_set_fn<attribute_type>, data, v8::Local<v8::Signature>(), 0,
-			v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect);
-		class_info_.js_function_template()->PrototypeTemplate()->SetAccessorProperty(
-			v8_name, getter_template, setter_template, v8::PropertyAttribute(v8::DontDelete));
+		v8::Local<v8::FunctionTemplate> setter_template;
+		if constexpr (!read_only)
+		{
+			setter_template = v8::FunctionTemplate::New(isolate(), &member_set_fn<attribute_type>, data, v8::Local<v8::Signature>(), 0,
+				v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect);
+		}
+		class_info_.js_function_template()->PrototypeTemplate()->SetAccessorProperty(v8_name, getter_template, setter_template, attributes);
 #else
 		v8::AccessorNameGetterCallback getter = &member_get<attribute_type>;
-		v8::AccessorNameSetterCallback setter = &member_set<attribute_type>;
-		detail::set_class_accessor(class_info_.js_function_template()->PrototypeTemplate(), v8_name, getter, setter, data, getter_effect);
+		v8::AccessorNameSetterCallback setter = nullptr;
+		if constexpr (!read_only)
+		{
+			setter = &member_set<attribute_type>;
+		}
+		detail::set_class_accessor(
+			class_info_.js_function_template()->PrototypeTemplate(), v8_name, getter, setter, data, getter_effect, attributes);
 #endif
 		return *this;
 	}
