@@ -14,13 +14,36 @@ v8pp::context v8pp::bench::make_context()
 	return v8pp::test::runtime::make_context();
 }
 
-void bench_property_scale(int count, std::string_view receiver, std::string_view order, std::string_view property);
+void bench_property_scale(v8pp::bench::property_case const& test);
 
 constexpr char property_scale_usage[] = "--property-scale <10000|100000> <base|derived|mixed> <sequential|shuffled> "
 										"[value|label|child|child-label|fast-value|member|fast-member]";
 
-bool is_scaled_property(std::string_view property)
+constexpr char binding_scale_usage[] = "--binding-scale <10000|100000> <base|derived|mixed> <sequential|shuffled> "
+									   "<value|label> <raw|shared> <var|getter|fast|snapshot>";
+
+bool valid_scale_arguments(int argc, char const* argv[], bool binding_scale)
 {
+	if (binding_scale ? argc != 8 : (argc != 5 && argc != 6))
+	{
+		return false;
+	}
+	std::string_view const count = argv[2];
+	std::string_view const receiver = argv[3];
+	std::string_view const order = argv[4];
+	if ((count != "10000" && count != "100000") || (receiver != "base" && receiver != "derived" && receiver != "mixed") ||
+		(order != "sequential" && order != "shuffled"))
+	{
+		return false;
+	}
+	std::string_view const property = argc >= 6 ? argv[5] : "value";
+	if (binding_scale)
+	{
+		std::string_view const ownership = argv[6];
+		std::string_view const binding = argv[7];
+		return (property == "value" || property == "label") && (ownership == "raw" || ownership == "shared") &&
+			(binding == "var" || binding == "getter" || binding == "fast" || binding == "snapshot");
+	}
 	return property == "value" || property == "label" || property == "child" || property == "child-label" || property == "fast-value" ||
 		property == "member" || property == "fast-member";
 }
@@ -69,7 +92,9 @@ try
 					  << "  --help,-h      Print this message and exit\n"
 					  << "  --version,-v   Print V8 and v8pp version\n"
 					  << "  " << property_scale_usage << '\n'
-					  << "                 Measure shared native property reads over a live population\n";
+					  << "                 Measure shared native property reads over a live population\n"
+					  << "  " << binding_scale_usage << '\n'
+					  << "                 Compare live fields, getters and snapshots including wrapping cost\n";
 			return 0;
 		}
 		else if (arg == "-v" || arg == "--version")
@@ -80,15 +105,13 @@ try
 		}
 	}
 
-	bool const property_scale = argc > 1 && std::string_view(argv[1]) == "--property-scale";
-	if (property_scale &&
-		((argc != 5 && argc != 6) || (std::string_view(argv[2]) != "10000" && std::string_view(argv[2]) != "100000") ||
-			(std::string_view(argv[3]) != "base" && std::string_view(argv[3]) != "derived" && std::string_view(argv[3]) != "mixed") ||
-			(std::string_view(argv[4]) != "sequential" && std::string_view(argv[4]) != "shuffled") ||
-			(argc == 6 && !is_scaled_property(argv[5]))))
+	std::string_view const option = argc > 1 ? argv[1] : "";
+	bool const binding_scale = option == "--binding-scale";
+	bool const scaled = binding_scale || option == "--property-scale";
+	if (scaled && !valid_scale_arguments(argc, argv, binding_scale))
 	{
-		std::cerr << "Use " << property_scale_usage << '\n';
-		return 1;
+		std::cerr << "Use " << (binding_scale ? binding_scale_usage : property_scale_usage) << '\n';
+		return EXIT_FAILURE;
 	}
 
 	v8pp::test::runtime runtime(argv[0]);
@@ -96,10 +119,11 @@ try
 	std::cout << "v8pp version " << v8pp::version() << "\n";
 	std::cout << "Wrapper backend: " << (runtime.managed_platform() ? "managed" : "portable") << '\n';
 
-	if (property_scale)
+	if (scaled)
 	{
 		int const count = std::string_view(argv[2]) == "10000" ? 10'000 : 100'000;
-		bench_property_scale(count, argv[3], argv[4], argc == 6 ? argv[5] : "value");
+		bench_property_scale(
+			{ count, argv[3], argv[4], argc >= 6 ? argv[5] : "value", binding_scale ? argv[6] : "shared", binding_scale ? argv[7] : "" });
 	}
 	else if (!run_benchmarks())
 	{

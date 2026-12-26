@@ -19,6 +19,16 @@ namespace v8pp::bench {
 
 context make_context();
 
+struct property_case
+{
+	int count;
+	std::string_view receiver;
+	std::string_view order;
+	std::string_view property;
+	std::string_view ownership = "shared";
+	std::string_view binding{};
+};
+
 struct result
 {
 	std::string name;

@@ -6,8 +6,10 @@
 #endif
 
 #include <chrono>
+#include <cstdint>
 #include <iostream>
 #include <memory>
+#include <ratio>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -27,6 +29,9 @@ struct scale_measurement
 	v8pp::bench::result samples{ "scaled property reads", reads, {} };
 	clock_type::duration setup;
 	clock_type::duration forced_gc;
+	clock_type::duration wrapping{};
+	std::int64_t heap_delta = 0;
+	double first_pass_ns = 0;
 	clock_type::time_point teardown_start{};
 #if V8PP_ENABLE_DISPATCH_DIAGNOSTICS
 	v8pp::detail::dispatch_counts dispatch{};
@@ -63,20 +68,67 @@ struct ParentControl
 	std::shared_ptr<LabeledControl> child;
 };
 
-template<typename Base, typename Configure>
+template<typename Base, typename Traits = v8pp::shared_ptr_traits, typename Configure>
 void register_controls(v8pp::context& context, Configure configure)
 {
-	v8pp::shared_class<Base> base(context.isolate());
+	v8pp::class_<Base, Traits> base(context.isolate());
 	base.template ctor<int>();
 	configure(base);
-	v8pp::shared_class<DerivedControl<Base>> child(context.isolate());
+	v8pp::class_<DerivedControl<Base>, Traits> child(context.isolate());
 	child.template ctor<int>().template inherit<Base>();
 	context.class_("Control", base);
 	context.class_("DerivedControl", child);
 }
 
-scale_measurement measure_property_scale(int count, std::string_view receiver, std::string_view order, std::string_view property)
+template<typename Base, typename Traits, auto Field, auto Getter>
+void register_binding(v8pp::context& context, v8pp::bench::property_case const& test)
 {
+	register_controls<Base, Traits>(context,
+		[&test](auto& base)
+		{
+			if (test.binding == "var")
+			{
+				base.var(test.property, Field);
+			}
+			else if (test.binding == "snapshot")
+			{
+				base.const_property(test.property, Getter);
+			}
+			else if (test.binding == "fast")
+			{
+				base.property(test.property, v8pp::fast_fn<Getter>);
+			}
+			else
+			{
+				base.property(test.property, Getter);
+			}
+		});
+}
+
+template<typename Traits>
+void register_binding(v8pp::context& context, v8pp::bench::property_case const& test)
+{
+	if (test.property == "label")
+	{
+		register_binding<LabeledControl, Traits, &LabeledControl::label, &LabeledControl::get_label>(context, test);
+	}
+	else
+	{
+		register_binding<Control, Traits, &Control::value, &Control::get_value>(context, test);
+	}
+}
+
+std::int64_t used_heap(v8::Isolate* isolate)
+{
+	v8::HeapStatistics stats;
+	isolate->GetHeapStatistics(&stats);
+	return static_cast<std::int64_t>(stats.used_heap_size());
+}
+
+scale_measurement measure_property_scale(v8pp::bench::property_case const& test)
+{
+	auto const& [count, receiver, order, property, ownership, binding] = test;
+	bool const compare_bindings = !binding.empty();
 	auto const setup_start = clock_type::now();
 	auto context = v8pp::bench::make_context();
 	auto* isolate = context.isolate();
@@ -84,7 +136,18 @@ scale_measurement measure_property_scale(int count, std::string_view receiver, s
 	bool const labels = property == "label";
 	bool const returns_child = property == "child" || property == "child-label";
 	bool const member_call = property == "member" || property == "fast-member";
-	if (labels || returns_child)
+	if (compare_bindings)
+	{
+		if (ownership == "raw")
+		{
+			register_binding<v8pp::raw_ptr_traits>(context, test);
+		}
+		else
+		{
+			register_binding<v8pp::shared_ptr_traits>(context, test);
+		}
+	}
+	else if (labels || returns_child)
 	{
 		register_controls<LabeledControl>(
 			context, [](auto& base) { base.property("label", &LabeledControl::get_label, &LabeledControl::set_label); });
@@ -126,7 +189,21 @@ scale_measurement measure_property_scale(int count, std::string_view receiver, s
 	context.value("labels", v8pp::to_v8(isolate, labels));
 
 	// Keep the order and property choices outside the timed JavaScript loop.
+	constexpr std::string_view indices = R"JS(
+            const indices = Uint32Array.from({ length: count }, (_, i) => i);
+            let state = 0x1234567;
+            for (let i = count - 1; i > 0; --i) {
+                state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+                const j = state % (i + 1);
+                [indices[i], indices[j]] = [indices[j], indices[i]];
+            })JS";
 	std::string source = "(() => {";
+	if (compare_bindings)
+	{
+		// Prepare the index vector and compile the script before timing population creation.
+		source += indices;
+		source += "\n            return () => {";
+	}
 	if (returns_child)
 	{
 		source += R"JS(
@@ -152,14 +229,11 @@ scale_measurement measure_property_scale(int count, std::string_view receiver, s
             });
         )JS";
 	}
+	if (!compare_bindings)
+	{
+		source += indices;
+	}
 	source += R"JS(
-            const indices = Uint32Array.from({ length: count }, (_, i) => i);
-            let state = 0x1234567;
-            for (let i = count - 1; i > 0; --i) {
-                state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-                const j = state % (i + 1);
-                [indices[i], indices[j]] = [indices[j], indices[i]];
-            }
             return passes => {
                 let sum = 0;
                 for (let pass = 0; pass < passes; ++pass) {
@@ -187,19 +261,44 @@ scale_measurement measure_property_scale(int count, std::string_view receiver, s
                     }
                 }
                 return sum;
-            };
+            };)JS";
+	if (compare_bindings)
+	{
+		source += "\n            };";
+	}
+	source += R"JS(
         })()
     )JS";
 
 	v8::TryCatch caught(isolate);
 	auto runner = context.run_script(source);
-	if (runner.IsEmpty() || !runner->IsFunction())
+	if (runner.IsEmpty() || caught.HasCaught() || !runner->IsFunction())
 	{
 		throw std::runtime_error("Could not construct the property benchmark population");
+	}
+	std::int64_t heap_before = 0;
+	clock_type::duration baseline_gc{};
+	clock_type::duration wrapping{};
+	if (compare_bindings)
+	{
+		// Compare live V8 heap sizes after collection. Native storage is outside this metric.
+		auto const before_gc = clock_type::now();
+		isolate->LowMemoryNotification();
+		baseline_gc = clock_type::now() - before_gc;
+		heap_before = used_heap(isolate);
+		// This includes native construction and filling the JS array in every binding mode.
+		auto const start = clock_type::now();
+		auto populated = runner.As<v8::Function>()->Call(isolate->GetCurrentContext(), v8::Undefined(isolate), 0, nullptr);
+		wrapping = clock_type::now() - start;
+		if (!populated.ToLocal(&runner) || caught.HasCaught() || !runner->IsFunction())
+		{
+			throw std::runtime_error("Could not wrap the binding benchmark population");
+		}
 	}
 	auto const gc_start = clock_type::now();
 	isolate->LowMemoryNotification();
 	auto const gc_finish = clock_type::now();
+	auto const heap_delta = compare_bindings ? used_heap(isolate) - heap_before : 0;
 
 	int const passes = reads / count;
 	int sum = 0;
@@ -220,8 +319,13 @@ scale_measurement measure_property_scale(int count, std::string_view receiver, s
 	}
 	int const expected = sum * passes;
 
-	scale_measurement measurement{ .checksum = expected, .setup = gc_start - setup_start, .forced_gc = gc_finish - gc_start };
-	for (int sample = 0; sample < 9; ++sample)
+	scale_measurement measurement{ .checksum = expected,
+		.setup = gc_start - setup_start - wrapping - baseline_gc,
+		.forced_gc = gc_finish - gc_start + baseline_gc,
+		.wrapping = wrapping,
+		.heap_delta = heap_delta };
+	// A separate first pass touches every wrapper exactly once, before the two normal warmups.
+	for (int sample = compare_bindings ? -1 : 0; sample < 9; ++sample)
 	{
 #if V8PP_ENABLE_DISPATCH_DIAGNOSTICS
 		if (sample == 2)
@@ -230,16 +334,20 @@ scale_measurement measure_property_scale(int count, std::string_view receiver, s
 		}
 #endif
 		v8::HandleScope scope(isolate);
-		v8::Local<v8::Value> argument = v8::Int32::New(isolate, passes);
+		v8::Local<v8::Value> argument = v8::Int32::New(isolate, sample < 0 ? 1 : passes);
 		v8::Local<v8::Value> actual;
 		auto start = clock_type::now();
 		bool ok = runner.As<v8::Function>()->Call(isolate->GetCurrentContext(), v8::Undefined(isolate), 1, &argument).ToLocal(&actual);
 		auto stop = clock_type::now();
-		if (!ok || caught.HasCaught() || !actual->IsNumber() || actual.As<v8::Number>()->Value() != expected)
+		if (!ok || caught.HasCaught() || !actual->IsNumber() || actual.As<v8::Number>()->Value() != (sample < 0 ? sum : expected))
 		{
 			throw std::runtime_error("Property benchmark failed its checksum");
 		}
-		if (sample >= 2)
+		if (sample < 0)
+		{
+			measurement.first_pass_ns = std::chrono::duration<double, std::nano>(stop - start).count() / count;
+		}
+		else if (sample >= 2)
 		{
 			measurement.samples.samples_ns.push_back(std::chrono::duration<double, std::nano>(stop - start).count() / reads);
 		}
@@ -253,18 +361,30 @@ scale_measurement measure_property_scale(int count, std::string_view receiver, s
 
 } // namespace
 
-void bench_property_scale(int count, std::string_view receiver, std::string_view order, std::string_view property)
+void bench_property_scale(v8pp::bench::property_case const& test)
 {
-	auto const measurement = measure_property_scale(count, receiver, order, property);
+	auto const& [count, receiver, order, property, ownership, binding] = test;
+	auto const measurement = measure_property_scale(test);
 	auto const teardown = clock_type::now() - measurement.teardown_start;
 	using milliseconds = std::chrono::duration<double, std::milli>;
 
 	std::cout << "objects,receiver,order,property,reads_per_sample,warmups,samples,checksum,min_ns,median_ns,max_ns,setup_ms,forced_gc_ms,"
-				 "teardown_ms\n"
+				 "teardown_ms";
+	if (!binding.empty())
+	{
+		std::cout << ",ownership,binding,wrap_ms,heap_delta_bytes,first_pass_ns_per_read";
+	}
+	std::cout << '\n'
 			  << count << ',' << receiver << ',' << order << ',' << property << ',' << reads << ",2,7," << measurement.checksum << ','
 			  << measurement.samples.min_ns() << ',' << measurement.samples.median_ns() << ',' << measurement.samples.max_ns() << ','
 			  << milliseconds(measurement.setup).count() << ',' << milliseconds(measurement.forced_gc).count() << ','
-			  << milliseconds(teardown).count() << '\n';
+			  << milliseconds(teardown).count();
+	if (!binding.empty())
+	{
+		std::cout << ',' << ownership << ',' << binding << ',' << milliseconds(measurement.wrapping).count() << ','
+				  << measurement.heap_delta << ',' << measurement.first_pass_ns;
+	}
+	std::cout << '\n';
 #if V8PP_ENABLE_DISPATCH_DIAGNOSTICS
 	auto const& counts = measurement.dispatch;
 	std::cout << "receiver_checks,expected_class_lookups,derived_registry_probes,shared_owner_copies,string_conversions,checked_member_"
