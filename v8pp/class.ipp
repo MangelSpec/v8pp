@@ -35,11 +35,6 @@ V8PP_IMPL std::string class_info::class_name(type_info const& type, type_info co
 	return "v8pp::class_<" + std::string(type.name()) + ", " + std::string(traits.name()) + ">";
 }
 
-static V8PP_IMPL v8::Local<v8::Private> wrapper_marker(v8::Isolate* isolate)
-{
-	return v8::Private::ForApi(isolate, v8pp::to_v8_name(isolate, "v8pp.wrapper"));
-}
-
 V8PP_IMPL weak_wrapper::weak_wrapper(classes& state) : state(state)
 {
 }
@@ -157,6 +152,13 @@ V8PP_IMPL object_registry<Traits>::object_registry(classes& state, v8::Isolate* 
 	// is published only after either constructor registers the actual instance.
 	js_func->InstanceTemplate()->SetInternalFieldCount(2);
 	func->InstanceTemplate()->SetInternalFieldCount(2);
+	if (!managed_wrappers_)
+	{
+		// The marker must survive a binding reset. Only the per-generation private key authenticates a live wrapper.
+		auto marker = state_.wrapper_marker();
+		js_func->InstanceTemplate()->SetPrivate(marker, v8::True(isolate_));
+		func->InstanceTemplate()->SetPrivate(marker, v8::True(isolate_));
+	}
 	func->Inherit(js_func);
 }
 
@@ -530,8 +532,7 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_this(
 		wrapped->registration = wrapped->portable_registration.get();
 		v8::Local<v8::Context> context = isolate_->GetCurrentContext();
 		portable_cell = state_.create_portable_cell(context);
-		if (portable_cell.IsEmpty() || !obj->SetPrivate(context, wrapper_marker(isolate_), v8::True(isolate_)).FromMaybe(false) ||
-			!obj->SetPrivate(context, state_.portable_key(), portable_cell).FromMaybe(false))
+		if (portable_cell.IsEmpty() || !obj->SetPrivate(context, state_.portable_key(), portable_cell).FromMaybe(false))
 		{
 			throw std::runtime_error("native wrapper registration failed");
 		}
@@ -698,19 +699,54 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_object(
 
 template<typename Traits>
 V8PP_IMPL typename object_registry<Traits>::pointer_type object_registry<Traits>::unwrap_object(
-	v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper)
+	v8::Isolate* isolate, type_info const& type, v8::Local<v8::Value> value)
 {
-	return unwrap<false>(value, registered_wrapper);
+	// An authenticated wrapper of the requested type already identifies its class.
+	// Walking a delegate may enter embedder hooks, so resolve the target class first.
+	wrapper_registration* registration = nullptr;
+	if (!value.IsEmpty() && value->IsObject() && value.As<v8::Object>()->InternalFieldCount() == 2)
+	{
+		if (auto* state = classes::instance(classes::operation::get, isolate))
+		{
+			registration = state->find_registration(value, has_managed_wrappers(isolate), {});
+		}
+	}
+	if (registration && registration->registry->type == type && registration->registry->traits == type_id<Traits>())
+	{
+		return static_cast<object_registry*>(registration->registry)->template unwrap<false>(*registration);
+	}
+	count_dispatch(&dispatch_counts::expected_class_lookups);
+	auto& registry = classes::find<Traits>(isolate, type);
+	if (!registration)
+	{
+		registration = registry.state_.find_registration(value, registry.managed_wrappers_, registry.callbacks.lifetime());
+		if (!registration)
+		{
+			return nullptr;
+		}
+	}
+	return registry.template unwrap<false>(*registration);
 }
 
 template<typename Traits>
 V8PP_IMPL void* object_registry<Traits>::borrow_receiver(v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper)
 {
-	return unwrap<true>(value, registered_wrapper);
+	auto* registration = state_.find_registration(value, managed_wrappers_, callbacks.lifetime());
+	if (!registration)
+	{
+		return nullptr;
+	}
+	auto* result = unwrap<true>(*registration);
+	if (result && registered_wrapper)
+	{
+		*registered_wrapper = value.As<v8::Object>();
+	}
+	return result;
 }
 
-// On success value is the exact wrapper, even when lookup began on a delegate.
-V8PP_IMPL wrapper_registration* classes::find_registration(v8::Local<v8::Value>& value, [[maybe_unused]] bool managed)
+// An empty lifetime restricts lookup to the receiver. On success value is the exact wrapper.
+V8PP_IMPL wrapper_registration* classes::find_registration(
+	v8::Local<v8::Value>& value, [[maybe_unused]] bool managed, std::shared_ptr<callback_group> const& delegation)
 {
 	constexpr int max_prototype_depth = 16;
 	for (int depth = 0; depth <= max_prototype_depth && !value.IsEmpty() && value->IsObject(); ++depth)
@@ -753,15 +789,26 @@ V8PP_IMPL wrapper_registration* classes::find_registration(v8::Local<v8::Value>&
 					return nullptr;
 				}
 			}
-			else if (obj->HasPrivate(context, wrapper_marker(isolate_)).FromMaybe(true) || obj->InternalFieldCount() != 0)
+			else
 			{
-				return nullptr;
+				// HasPrivate can run queued jobs. The binding may be gone or replaced
+				// when it returns, even if the delegate now points to a valid wrapper.
+				auto const lifetime = delegation; // NOLINT(performance-unnecessary-copy-initialization)
+				if (!lifetime || obj->HasPrivate(context, wrapper_marker()).FromMaybe(true) || !lifetime->live ||
+					obj->InternalFieldCount() != 0)
+				{
+					return nullptr;
+				}
 			}
 		}
 
 		if (registration)
 		{
 			return registration->registry && !registration->registry->retired ? registration : nullptr;
+		}
+		if (!delegation)
+		{
+			return nullptr;
 		}
 		value = wrapper_prototype(obj);
 	}
@@ -772,7 +819,7 @@ V8PP_IMPL v8::Local<v8::Object> overload_receiver(v8::Isolate* isolate, v8::Loca
 {
 	auto* state = classes::instance(classes::operation::get, isolate);
 	v8::Local<v8::Value> value = receiver;
-	if (state && state->find_registration(value, has_managed_wrappers(isolate)))
+	if (state && state->find_registration(value, has_managed_wrappers(isolate), native_dispatch_state::get(isolate)->callbacks))
 	{
 		return value.As<v8::Object>();
 	}
@@ -792,7 +839,7 @@ V8PP_IMPL bool object_registry<Traits>::cast_guard::live() const
 	}
 	// A different object may have retired. Recheck the original wrapper, never its delegate.
 	auto current = wrapper;
-	auto* registration = source->state_.find_registration(current, source->managed_wrappers_);
+	auto* registration = source->state_.find_registration(current, source->managed_wrappers_, source->callbacks.lifetime());
 	return registration && registration->registry == source && current == wrapper;
 }
 
@@ -803,7 +850,7 @@ V8PP_IMPL Result object_registry<Traits>::unwrap_custom(
 {
 	constexpr bool borrow = std::is_void_v<T>;
 	rethrow_scope errors(isolate_);
-	auto* registration = state_.find_registration(value, managed_wrappers_);
+	auto* registration = state_.find_registration(value, managed_wrappers_, callbacks.lifetime());
 	if (!registration || registration->registry->traits != traits)
 	{
 		return nullptr;
@@ -903,20 +950,14 @@ V8PP_IMPL Result object_registry<Traits>::unwrap_custom(
 
 template<typename Traits>
 template<bool Borrow>
-V8PP_IMPL auto object_registry<Traits>::unwrap(v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper)
-	-> std::conditional_t<Borrow, void*, pointer_type>
+V8PP_IMPL auto object_registry<Traits>::unwrap(wrapper_registration const& registration) -> std::conditional_t<Borrow, void*, pointer_type>
 {
-	auto* registration = state_.find_registration(value, managed_wrappers_);
-	if (!registration)
-	{
-		return nullptr;
-	}
-	auto const* registry = registration->registry;
+	auto const* registry = registration.registry;
 	if (registry != this && registry->traits != traits)
 	{
 		return nullptr;
 	}
-	auto const& object = std::get<pointer_type>(registration->owner);
+	auto const& object = std::get<pointer_type>(registration.owner);
 	// Borrowed calls keep the canonical owner pinned through native dispatch.
 	// Adjust only the address, then alias the owner if an owning result is needed.
 	auto ptr = [&object]() -> cast_pointer
@@ -941,10 +982,6 @@ V8PP_IMPL auto object_registry<Traits>::unwrap(v8::Local<v8::Value> value, v8::L
 	if (registry != this && !static_cast<object_registry const*>(registry)->cast(ptr, type))
 	{
 		return nullptr;
-	}
-	if (registered_wrapper)
-	{
-		*registered_wrapper = value.As<v8::Object>();
 	}
 	if constexpr (std::same_as<Traits, shared_ptr_traits> && !Borrow)
 	{
@@ -1112,6 +1149,15 @@ V8PP_IMPL classes* classes::instance(operation op, v8::Isolate* isolate)
 		state->registrations.reset(new classes(isolate));
 	}
 	return static_cast<classes*>(state->registrations.get());
+}
+
+V8PP_IMPL v8::Local<v8::Private> classes::wrapper_marker()
+{
+	if (wrapper_marker_.IsEmpty())
+	{
+		wrapper_marker_.Reset(isolate_, v8::Private::ForApi(isolate_, v8pp::to_v8_name(isolate_, "v8pp.wrapper")));
+	}
+	return wrapper_marker_.Get(isolate_);
 }
 
 V8PP_IMPL v8::Local<v8::Private> classes::portable_key()

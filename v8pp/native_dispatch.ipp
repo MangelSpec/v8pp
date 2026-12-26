@@ -119,7 +119,8 @@ V8PP_IMPL native_dispatch_scope::native_dispatch_scope(v8::Isolate* isolate) : s
 
 V8PP_IMPL native_dispatch_scope::~native_dispatch_scope()
 {
-	if (--state_.depth == 0)
+	// With live bindings and no queued work, neither draining nor releasing can do anything.
+	if (--state_.depth == 0 && (state_.first_pending || !state_.callbacks))
 	{
 		state_.drain();
 		state_.release_if_idle();
