@@ -27,6 +27,7 @@ struct property_case
 	std::string_view property;
 	std::string_view ownership = "shared";
 	std::string_view binding{};
+	std::string_view access{};
 };
 
 struct result

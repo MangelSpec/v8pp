@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <ratio>
 #include <stdexcept>
@@ -20,6 +21,7 @@ namespace {
 constexpr std::string_view short_label = "Tab ";
 constexpr std::string_view long_label = "Show advanced option ";
 constexpr int reads = 1'000'000;
+constexpr int removal_stride = 17;
 
 using clock_type = std::chrono::steady_clock;
 
@@ -32,6 +34,7 @@ struct scale_measurement
 	clock_type::duration wrapping{};
 	std::int64_t heap_delta = 0;
 	double first_pass_ns = 0;
+	int native_calls = 0;
 	clock_type::time_point teardown_start{};
 #if V8PP_ENABLE_DISPATCH_DIAGNOSTICS
 	v8pp::detail::dispatch_counts dispatch{};
@@ -53,6 +56,44 @@ struct LabeledControl
 	std::string const& get_label() const { return label; }
 	void set_label(std::string const& next) { label = next; }
 	std::string label;
+};
+
+struct Population
+{
+	struct Record
+	{
+		std::int32_t value;
+	};
+	std::map<int, Record> records;
+	std::map<int, Record const*> active;
+	int calls = 0;
+};
+
+struct MemberControl
+{
+	MemberControl(Population& population, int id) : population(population), id(id), value((id * 13 + 17) & 1023) {}
+
+	std::int32_t read() const noexcept
+	{
+		++population.calls;
+		return value;
+	}
+
+	std::int32_t lookup() const noexcept
+	{
+		++population.calls;
+		auto const active = population.active.find(id);
+		if (active != population.active.end())
+		{
+			return active->second->value;
+		}
+		auto const entry = population.records.find(id);
+		return entry == population.records.end() ? -1 : entry->second.value;
+	}
+
+	Population& population;
+	int id;
+	std::int32_t value;
 };
 
 template<typename Base>
@@ -105,10 +146,75 @@ void register_binding(v8pp::context& context, v8pp::bench::property_case const& 
 		});
 }
 
-template<typename Traits>
-void register_binding(v8pp::context& context, v8pp::bench::property_case const& test)
+template<typename Traits, auto Getter>
+void register_member(v8pp::context& context, v8pp::bench::property_case const& test, Population& population)
 {
-	if (test.property == "label")
+	auto set_factory = [&population]<typename T>(v8pp::class_<T, Traits>& binding)
+	{
+		binding.ctor([&population](v8::FunctionCallbackInfo<v8::Value> const& args)
+			{ return Traits::template create<T>(population, v8pp::from_v8<int>(args.GetIsolate(), args[0])); });
+	};
+	v8pp::class_<MemberControl, Traits> base(context.isolate());
+	set_factory(base);
+	bool const method = test.access == "method";
+	auto bind = [&](auto getter)
+	{
+		if (method)
+		{
+			base.function("operation", getter);
+		}
+		else
+		{
+			base.property("operation", getter);
+		}
+	};
+	if (test.binding == "tagged")
+	{
+		bind(v8pp::fast_fn<Getter>);
+	}
+	else if (test.binding == "ordinary")
+	{
+		bind(Getter);
+	}
+	v8pp::class_<DerivedControl<MemberControl>, Traits> child(context.isolate());
+	set_factory(child);
+	child.template inherit<MemberControl>();
+	context.class_("Control", base);
+	context.class_("DerivedControl", child);
+	if (test.binding == "optimized")
+	{
+		if (method)
+		{
+			base.template fast_method<Getter>("operation");
+		}
+		else
+		{
+			base.template fast_property<Getter>("operation");
+		}
+	}
+}
+
+template<typename Traits>
+void register_binding(v8pp::context& context, v8pp::bench::property_case const& test, Population& population)
+{
+	if (test.property == "lookup")
+	{
+		for (int id = 0; id < test.count; ++id)
+		{
+			auto const entry = population.records.emplace_hint(population.records.end(), id, Population::Record{ (id * 13 + 17) & 1023 });
+			// Include both receiver types in the subset when the population is mixed.
+			if (id % 4 < 2)
+			{
+				population.active.emplace_hint(population.active.end(), id, &entry->second);
+			}
+		}
+		register_member<Traits, &MemberControl::lookup>(context, test, population);
+	}
+	else if (!test.access.empty())
+	{
+		register_member<Traits, &MemberControl::read>(context, test, population);
+	}
+	else if (test.property == "label")
 	{
 		register_binding<LabeledControl, Traits, &LabeledControl::label, &LabeledControl::get_label>(context, test);
 	}
@@ -127,8 +233,9 @@ std::int64_t used_heap(v8::Isolate* isolate)
 
 scale_measurement measure_property_scale(v8pp::bench::property_case const& test)
 {
-	auto const& [count, receiver, order, property, ownership, binding] = test;
+	auto const& [count, receiver, order, property, ownership, binding, access] = test;
 	bool const compare_bindings = !binding.empty();
+	Population population;
 	auto const setup_start = clock_type::now();
 	auto context = v8pp::bench::make_context();
 	auto* isolate = context.isolate();
@@ -140,11 +247,11 @@ scale_measurement measure_property_scale(v8pp::bench::property_case const& test)
 	{
 		if (ownership == "raw")
 		{
-			register_binding<v8pp::raw_ptr_traits>(context, test);
+			register_binding<v8pp::raw_ptr_traits>(context, test, population);
 		}
 		else
 		{
-			register_binding<v8pp::shared_ptr_traits>(context, test);
+			register_binding<v8pp::shared_ptr_traits>(context, test, population);
 		}
 	}
 	else if (labels || returns_child)
@@ -186,7 +293,7 @@ scale_measurement measure_property_scale(v8pp::bench::property_case const& test)
 	}
 	context.value("count", v8pp::to_v8(isolate, count));
 	context.value("shape", v8pp::to_v8(isolate, std::string(receiver)));
-	context.value("labels", v8pp::to_v8(isolate, labels));
+	context.value("useIndex", v8pp::to_v8(isolate, labels || !access.empty()));
 
 	// Keep the order and property choices outside the timed JavaScript loop.
 	constexpr std::string_view indices = R"JS(
@@ -225,7 +332,7 @@ scale_measurement measure_property_scale(v8pp::bench::property_case const& test)
 		source += R"JS(
             const controls = Array.from({ length: count }, (_, i) => {
                 const Type = shape === 'derived' || (shape === 'mixed' && i % 2) ? DerivedControl : Control;
-                return new Type(labels ? i : (i * 13 + 17) & 1023);
+                return new Type(useIndex ? i : (i * 13 + 17) & 1023);
             });
         )JS";
 	}
@@ -249,9 +356,13 @@ scale_measurement measure_property_scale(v8pp::bench::property_case const& test)
 	{
 		source += ".child.label.length";
 	}
-	else if (member_call)
+	else if (member_call || access == "method")
 	{
 		source += ".operation()";
+	}
+	else if (access == "getter")
+	{
+		source += ".operation";
 	}
 	else
 	{
@@ -317,7 +428,15 @@ scale_measurement measure_property_scale(v8pp::bench::property_case const& test)
 			sum += (i * 13 + 17) & 1023;
 		}
 	}
-	int const expected = sum * passes;
+	int warm_sum = sum;
+	if (property == "lookup")
+	{
+		for (int id = 0; id < count; id += removal_stride)
+		{
+			warm_sum -= ((id * 13 + 17) & 1023) + 1;
+		}
+	}
+	int const expected = warm_sum * passes;
 
 	scale_measurement measurement{ .checksum = expected,
 		.setup = gc_start - setup_start - wrapping - baseline_gc,
@@ -336,6 +455,7 @@ scale_measurement measure_property_scale(v8pp::bench::property_case const& test)
 		v8::HandleScope scope(isolate);
 		v8::Local<v8::Value> argument = v8::Int32::New(isolate, sample < 0 ? 1 : passes);
 		v8::Local<v8::Value> actual;
+		population.calls = 0;
 		auto start = clock_type::now();
 		bool ok = runner.As<v8::Function>()->Call(isolate->GetCurrentContext(), v8::Undefined(isolate), 1, &argument).ToLocal(&actual);
 		auto stop = clock_type::now();
@@ -343,17 +463,38 @@ scale_measurement measure_property_scale(v8pp::bench::property_case const& test)
 		{
 			throw std::runtime_error("Property benchmark failed its checksum");
 		}
+		if (!access.empty() && population.calls != (sample < 0 ? count : reads))
+		{
+			throw std::runtime_error("Member benchmark failed its native call count");
+		}
 		if (sample < 0)
 		{
 			measurement.first_pass_ns = std::chrono::duration<double, std::nano>(stop - start).count() / count;
+			if (property == "lookup")
+			{
+				// Leave every wrapper alive. Removed IDs must resolve to -1 on all later reads.
+				for (int id = 0; id < count; id += removal_stride)
+				{
+					population.active.erase(id);
+					population.records.erase(id);
+				}
+			}
 		}
 		else if (sample >= 2)
 		{
+			measurement.native_calls += population.calls;
 			measurement.samples.samples_ns.push_back(std::chrono::duration<double, std::nano>(stop - start).count() / reads);
 		}
 	}
 #if V8PP_ENABLE_DISPATCH_DIAGNOSTICS
 	measurement.dispatch = v8pp::detail::read_dispatch_counts();
+	auto const& counts = measurement.dispatch;
+	// Ordinary property access uses the property callback, outside member dispatch.
+	if (!access.empty() && (access == "method" || binding != "ordinary") &&
+		counts.checked_member_entries + counts.optimized_member_entries != static_cast<std::uint64_t>(measurement.native_calls))
+	{
+		throw std::runtime_error("Member benchmark failed its dispatch count");
+	}
 #endif
 	measurement.teardown_start = clock_type::now();
 	return measurement;
@@ -363,7 +504,7 @@ scale_measurement measure_property_scale(v8pp::bench::property_case const& test)
 
 void bench_property_scale(v8pp::bench::property_case const& test)
 {
-	auto const& [count, receiver, order, property, ownership, binding] = test;
+	auto const& [count, receiver, order, property, ownership, binding, access] = test;
 	auto const measurement = measure_property_scale(test);
 	auto const teardown = clock_type::now() - measurement.teardown_start;
 	using milliseconds = std::chrono::duration<double, std::milli>;
@@ -373,6 +514,10 @@ void bench_property_scale(v8pp::bench::property_case const& test)
 	if (!binding.empty())
 	{
 		std::cout << ",ownership,binding,wrap_ms,heap_delta_bytes,first_pass_ns_per_read";
+	}
+	if (!access.empty())
+	{
+		std::cout << ",access,native_calls";
 	}
 	std::cout << '\n'
 			  << count << ',' << receiver << ',' << order << ',' << property << ',' << reads << ",2,7," << measurement.checksum << ','
@@ -384,13 +529,23 @@ void bench_property_scale(v8pp::bench::property_case const& test)
 		std::cout << ',' << ownership << ',' << binding << ',' << milliseconds(measurement.wrapping).count() << ','
 				  << measurement.heap_delta << ',' << measurement.first_pass_ns;
 	}
+	if (!access.empty())
+	{
+		std::cout << ',' << access << ',' << measurement.native_calls;
+	}
 	std::cout << '\n';
 #if V8PP_ENABLE_DISPATCH_DIAGNOSTICS
 	auto const& counts = measurement.dispatch;
 	std::cout << "receiver_checks,expected_class_lookups,derived_registry_probes,shared_owner_copies,string_conversions,checked_member_"
-				 "entries,optimized_member_entries\n"
+				 "entries,optimized_member_entries"
+			  << (access.empty() ? "" : ",member_retries") << '\n'
 			  << counts.receiver_checks << ',' << counts.expected_class_lookups << ',' << counts.derived_registry_probes << ','
 			  << counts.shared_owner_copies << ',' << counts.string_conversions << ',' << counts.checked_member_entries << ','
-			  << counts.optimized_member_entries << '\n';
+			  << counts.optimized_member_entries;
+	if (!access.empty())
+	{
+		std::cout << ',' << counts.member_retries;
+	}
+	std::cout << '\n';
 #endif
 }

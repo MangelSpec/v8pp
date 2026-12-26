@@ -23,9 +23,14 @@ constexpr char property_scale_usage[] = "--property-scale <10000|100000> <base|d
 constexpr char binding_scale_usage[] = "--binding-scale <10000|100000> <base|derived|mixed> <sequential|shuffled> "
 									   "<value|label> <raw|shared> <var|getter|fast|snapshot>";
 
-bool valid_scale_arguments(int argc, char const* argv[], bool binding_scale)
+constexpr char member_scale_usage[] = "--member-scale <10000|100000> <base|derived|mixed> <sequential|shuffled> "
+									  "<value|lookup> <raw|shared> <ordinary|tagged|optimized> <method|getter>";
+
+bool valid_scale_arguments(int argc, char const* argv[])
 {
-	if (binding_scale ? argc != 8 : (argc != 5 && argc != 6))
+	std::string_view const option = argv[1];
+	if ((option == "--property-scale" && argc != 5 && argc != 6) || (option == "--binding-scale" && argc != 8) ||
+		(option == "--member-scale" && argc != 9))
 	{
 		return false;
 	}
@@ -38,11 +43,21 @@ bool valid_scale_arguments(int argc, char const* argv[], bool binding_scale)
 		return false;
 	}
 	std::string_view const property = argc >= 6 ? argv[5] : "value";
-	if (binding_scale)
+	if (option != "--property-scale")
 	{
 		std::string_view const ownership = argv[6];
 		std::string_view const binding = argv[7];
-		return (property == "value" || property == "label") && (ownership == "raw" || ownership == "shared") &&
+		if (ownership != "raw" && ownership != "shared")
+		{
+			return false;
+		}
+		if (option == "--member-scale")
+		{
+			std::string_view const access = argv[8];
+			return (property == "value" || property == "lookup") &&
+				(binding == "ordinary" || binding == "tagged" || binding == "optimized") && (access == "method" || access == "getter");
+		}
+		return (property == "value" || property == "label") &&
 			(binding == "var" || binding == "getter" || binding == "fast" || binding == "snapshot");
 	}
 	return property == "value" || property == "label" || property == "child" || property == "child-label" || property == "fast-value" ||
@@ -96,7 +111,9 @@ try
 					  << "  " << property_scale_usage << '\n'
 					  << "                 Measure shared native property reads over a live population\n"
 					  << "  " << binding_scale_usage << '\n'
-					  << "                 Compare live fields, getters and snapshots including wrapping cost\n";
+					  << "                 Compare live fields, getters and snapshots including wrapping cost\n"
+					  << "  " << member_scale_usage << '\n'
+					  << "                 Compare member dispatch for direct reads and ID lookups\n";
 			return 0;
 		}
 		else if (arg == "-v" || arg == "--version")
@@ -113,11 +130,12 @@ try
 		std::cerr << "Use --numeric-calls without additional arguments\n";
 		return EXIT_FAILURE;
 	}
+	bool const member_scale = option == "--member-scale";
 	bool const binding_scale = option == "--binding-scale";
-	bool const scaled = binding_scale || option == "--property-scale";
-	if (scaled && !valid_scale_arguments(argc, argv, binding_scale))
+	bool const scaled = member_scale || binding_scale || option == "--property-scale";
+	if (scaled && !valid_scale_arguments(argc, argv))
 	{
-		std::cerr << "Use " << (binding_scale ? binding_scale_usage : property_scale_usage) << '\n';
+		std::cerr << "Use " << (member_scale ? member_scale_usage : binding_scale ? binding_scale_usage : property_scale_usage) << '\n';
 		return EXIT_FAILURE;
 	}
 
@@ -133,8 +151,8 @@ try
 	else if (scaled)
 	{
 		int const count = std::string_view(argv[2]) == "10000" ? 10'000 : 100'000;
-		bench_property_scale(
-			{ count, argv[3], argv[4], argc >= 6 ? argv[5] : "value", binding_scale ? argv[6] : "shared", binding_scale ? argv[7] : "" });
+		bench_property_scale({ count, argv[3], argv[4], argc >= 6 ? argv[5] : "value", argc >= 8 ? argv[6] : "shared",
+			argc >= 8 ? argv[7] : "", member_scale ? argv[8] : "" });
 	}
 	else if (!run_benchmarks())
 	{
