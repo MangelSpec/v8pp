@@ -10,6 +10,14 @@ project(v8pp
 
 # Keep compiler policy private to this project's own translation units.
 # Only the standard, V8 ABI and accurate __cplusplus are consumer requirements.
+function(v8pp_target_warnings target)
+	if(MSVC)
+		target_compile_options(${target} PRIVATE /W4)
+	else()
+		target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+	endif()
+endfunction()
+
 function(v8pp_target_defaults target)
 	set_target_properties(${target} PROPERTIES
 		CXX_STANDARD 23
@@ -17,14 +25,15 @@ function(v8pp_target_defaults target)
 		CXX_EXTENSIONS OFF)
 	if(MSVC)
 		target_compile_options(${target} PRIVATE
-			/GR- /EHsc /permissive- /W4 $<$<CXX_COMPILER_ID:MSVC>:/Zc:preprocessor> /utf-8)
+			/GR- /EHsc /permissive- $<$<CXX_COMPILER_ID:MSVC>:/Zc:preprocessor> /utf-8)
 	else()
-		target_compile_options(${target} PRIVATE -fno-rtti -fexceptions -Wall -Wextra -Wpedantic)
+		target_compile_options(${target} PRIVATE -fno-rtti -fexceptions)
 	endif()
+	v8pp_target_warnings(${target})
 endfunction()
 
-if (MSVC)
-	# static CRT when using a custom V8 monolith built with /MT
+if(MSVC AND NOT TARGET V8::V8)
+	# Select the static CRT only for the custom V8 monolith selected here.
 	if(DEFINED CUSTOM_V8_LIB_PATH OR DEFINED CUSTOM_V8_LIB_PATH_ABS)
 		set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
