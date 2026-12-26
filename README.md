@@ -1,6 +1,6 @@
 # v8pp
 
-[![CMake builds and tests for C++23](https://github.com/MangelSpec/v8pp/actions/workflows/cmake.yml/badge.svg?branch=c%2B%2B23)](https://github.com/MangelSpec/v8pp/actions/workflows/cmake.yml?query=branch%3Ac%2B%2B23)
+[![CMake builds and tests for C++23](https://github.com/MangelSpec/v8pp/actions/workflows/cmake.yml/badge.svg?branch=master)](https://github.com/MangelSpec/v8pp/actions/workflows/cmake.yml?query=branch%3Amaster)
 
 **C++23 bindings for [V8](https://v8.dev/).** Expose native functions and classes
 to JavaScript, call scripts from C++, or build a Node.js addon. This fork of
