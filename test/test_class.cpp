@@ -6,13 +6,16 @@
 
 #include "test.hpp"
 
+#include <concepts>
+#include <functional>
+#include <memory>
 #include <type_traits>
 
 namespace {
 
 struct class_constant
 {
-	void (*on_convert)(v8::Isolate*);
+	std::function<void(v8::Isolate*)> on_convert;
 };
 
 } // namespace
@@ -20,7 +23,7 @@ struct class_constant
 template<>
 struct v8pp::convert<class_constant>
 {
-	static v8::Local<v8::Value> to_v8(v8::Isolate* isolate, class_constant value)
+	static v8::Local<v8::Value> to_v8(v8::Isolate* isolate, class_constant const& value)
 	{
 		value.on_convert(isolate);
 		return v8pp::to_v8(isolate, 42);
@@ -557,6 +560,63 @@ void test_multiple_inheritance()
 		base.reset();
 		check("releasing the last base alias releases the derived owner", lifetime.expired());
 	}
+}
+
+template<typename Traits>
+void test_instance_snapshots()
+{
+	struct Record
+	{
+		std::string code;
+		std::string label;
+		int evaluations = 0;
+		std::string const& snapshot()
+		{
+			++evaluations;
+			return label;
+		}
+	};
+	using Binding = v8pp::class_<Record, Traits>;
+	auto record = std::make_shared<Record>("one", "First");
+	typename Binding::object_pointer_type ptr;
+	if constexpr (std::same_as<Traits, v8pp::raw_ptr_traits>)
+	{
+		ptr = record.get();
+	}
+	else
+	{
+		ptr = record;
+	}
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	Binding binding(isolate);
+	binding.const_property("code", &Record::code).const_property("label", &Record::snapshot).var("live", &Record::label);
+	context.value("first", Binding::reference_external(isolate, ptr));
+	context.value("other", Binding::create_object(isolate, "two", "Second"));
+	record->label = "Updated";
+	context.value("alias", Binding::find_object(isolate, ptr));
+	check("a snapshot is per wrapper and shared by aliases", run_script<bool>(context, R"(
+		first === alias && first.code === "one" && first.label === "First" && alias.label === "First" &&
+		first.live === "Updated" && other.code === "two" && other.label === "Second"
+	)"));
+	check("a snapshot is an enumerable, immutable own data property", run_script<bool>(context, R"(
+		"use strict";
+		(() => {
+			const desc = Object.getOwnPropertyDescriptor(first, "label");
+			if (!desc || desc.value !== "First" || !desc.enumerable || desc.writable || desc.configurable) return false;
+			try { first.label = "New"; return false; } catch (e) { if (!(e instanceof TypeError)) return false; }
+			try { delete first.label; } catch (e) { return e instanceof TypeError && first.label === "First"; }
+			return false;
+		})()
+	)"));
+	check_eq("reading a snapshot never re-enters its getter", record->evaluations, 1);
+	Binding::unreference_external(isolate, ptr);
+	context.value("fresh", Binding::reference_external(isolate, ptr));
+	check("rewrapping reads the new value and leaves the retired snapshot alone",
+		run_script<bool>(context, R"(fresh !== first && fresh.label === "Updated" && first.label === "First")"));
+	check_eq("the new wrapper evaluates its getter once", record->evaluations, 2);
+	Binding::unreference_external(isolate, ptr);
 }
 
 template<typename Traits>
@@ -1147,6 +1207,412 @@ void test_factory_retirement()
 }
 
 template<typename Traits>
+void test_snapshot_registration()
+{
+	struct Item
+	{
+	};
+	using Binding = v8pp::class_<Item, Traits>;
+	struct Getter
+	{
+		std::function<void()> on_copy;
+		explicit Getter(std::function<void()> copy) : on_copy(std::move(copy)) {}
+		Getter(Getter const& other) : on_copy(other.on_copy) { on_copy(); }
+		Getter(Getter&&) = default;
+		Getter& operator=(Getter const&) = delete;
+		Getter& operator=(Getter&&) = delete;
+		~Getter() = default;
+		int operator()(Item&) const { return 42; }
+	};
+	for (int action : { 0, 1, 2 })
+	{
+		std::string name = "original";
+		auto context = make_test_context();
+		auto* isolate = context.isolate();
+		v8::HandleScope scope(isolate);
+		auto error = v8::Object::New(isolate);
+		Binding binding(isolate);
+		Getter getter(
+			[&name, isolate, error, action]
+			{
+				name = "changed";
+				if (action == 1)
+				{
+					Binding::destroy(isolate);
+				}
+				else if (action == 2)
+				{
+					isolate->ThrowException(error);
+				}
+			});
+		v8::TryCatch caught(isolate);
+		if (action == 0)
+		{
+			binding.const_property(name, getter);
+			context.value("sample", Binding::create_object(isolate));
+			check("registration owns the name before copying the getter",
+				run_script<bool>(context, "sample.original === 42 && !('changed' in sample)"));
+		}
+		else
+		{
+			check_ex<std::runtime_error>("a getter copy cannot publish into a failed registration",
+				[&binding, &name, &getter] { binding.const_property(name, getter); });
+			check("getter copy preserves its original exception",
+				action == 2 ? caught.HasCaught() && caught.Exception() == error : !caught.HasCaught());
+		}
+	}
+}
+
+struct snapshot_temporary_source
+{
+	bool view_alive = false;
+	class_constant value{ [this](v8::Isolate*)
+		{
+			check("snapshot conversion keeps its implicit argument alive", view_alive);
+		} };
+};
+
+template<typename Traits>
+void test_snapshot_temporaries()
+{
+	using Base = snapshot_temporary_source;
+	struct View
+	{
+		View(Base& source) : source(source) { source.view_alive = true; }
+		~View() { source.view_alive = false; }
+		Base& source;
+	};
+	struct Derived : Base
+	{
+	};
+	struct Pending
+	{
+		v8::Isolate* isolate;
+		v8::Local<v8::Object> error;
+		~Pending() { isolate->ThrowException(error); }
+	};
+
+	int derived_reads = 0;
+	int releases = 0;
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	using Parent = v8pp::class_<Base, Traits>;
+	using Binding = v8pp::class_<Derived, Traits>;
+	Parent base(isolate);
+	base.const_property("view", [](View const& view) -> class_constant const& { return view.source.value; });
+	context.value("sample", Parent::create_object(isolate));
+	check_eq("the snapshot converts the reference returned through the view", run_script<int>(context, "sample.view"), 42);
+
+	auto error = v8::Object::New(isolate);
+	base.const_property("pending",
+		[isolate, error](Base&)
+		{
+			// Only the by-value result owns the exception trigger after conversion.
+			return class_constant{ [pending = std::make_shared<Pending>(isolate, error)](v8::Isolate*) {} };
+		});
+	Binding derived(isolate,
+		[&releases](v8::Isolate*, typename Binding::object_pointer_type const& ptr)
+		{
+			++releases;
+			Traits::destroy(ptr);
+		});
+	derived.template inherit<Base>().const_property("derived", [&derived_reads](Derived&) { return ++derived_reads; });
+	v8::TryCatch caught(isolate);
+	check_ex<std::runtime_error>("a throwing snapshot temporary prevents publication", [isolate] { Binding::create_object(isolate); });
+	check("the snapshot destructor's exception survives rollback", caught.HasCaught() && caught.Exception() == error);
+	check_eq("no derived getter runs with an exception pending", derived_reads, 0);
+	check_eq("failed snapshot publication releases the native object once", releases, 1);
+}
+
+template<typename Traits>
+void test_inherited_snapshot_retirement()
+{
+	struct Base
+	{
+	};
+	struct Middle : Base
+	{
+	};
+	struct Derived : Middle
+	{
+	};
+	using Parent = v8pp::class_<Middle, Traits>;
+	using Binding = v8pp::class_<Derived, Traits>;
+	struct Scenario
+	{
+		void (*retire)(v8::Isolate*);
+		bool during_conversion;
+	};
+	for (auto const scenario :
+		{ Scenario{ &Binding::destroy, false }, Scenario{ &Parent::destroy, false }, Scenario{ &Parent::destroy, true } })
+	{
+		int base_reads = 0;
+		int conversions = 0;
+		int derived_reads = 0;
+		int releases = 0;
+		auto context = make_test_context();
+		auto* isolate = context.isolate();
+		v8::HandleScope scope(isolate);
+		class_constant const result{ [&](v8::Isolate* current)
+			{
+				++conversions;
+				if (scenario.during_conversion)
+				{
+					scenario.retire(current);
+				}
+			} };
+		v8pp::class_<Base, Traits> base(isolate);
+		base.const_property("base",
+			[&](Base&)
+			{
+				++base_reads;
+				if (!scenario.during_conversion)
+				{
+					scenario.retire(isolate);
+				}
+				return result;
+			});
+		Parent middle(isolate);
+		middle.template inherit<Base>();
+		Binding derived(isolate,
+			[&releases](v8::Isolate*, typename Binding::object_pointer_type const& ptr)
+			{
+				++releases;
+				Traits::destroy(ptr);
+			});
+		derived.template inherit<Middle>().const_property("derived", [&derived_reads](Derived&) { return ++derived_reads; });
+
+		check_ex<std::runtime_error>(
+			"retirement during an inherited snapshot prevents publication", [&] { Binding::create_object(isolate); });
+		check_eq("the inherited getter runs once", base_reads, 1);
+		check_eq("failed publication rolls back the native object once", releases, 1);
+		check_eq("conversion runs only if the getter left every registration live", conversions, scenario.during_conversion ? 1 : 0);
+		check_eq("retirement skips the derived snapshot getter", derived_reads, 0);
+	}
+}
+
+#if V8PP_HEADER_ONLY
+// Only header-only builds instantiate registries for user-defined pointer traits.
+struct snapshot_casts : v8pp::raw_ptr_traits
+{
+	template<typename T>
+	requires std::is_class_v<T>
+	using object_pointer_type = T*;
+
+	struct Base
+	{
+		v8::Local<v8::Value> error;
+		int& adjustments;
+		bool reject_final_cast = true;
+		int member_reads = 0;
+		int read() { return ++member_reads; }
+	};
+	struct Derived : Base
+	{
+		Derived(v8::Local<v8::Value> error, int& adjustments) : Base{ error, adjustments } {}
+		Derived* retire = nullptr;
+		void (*retire_owner)(v8::Isolate*) = nullptr;
+	};
+
+	// A custom key can be implicitly convertible to the canonical pointer type.
+	static Base* key(object_id ptr) noexcept { return static_cast<Base*>(ptr); }
+
+	template<typename T, typename U>
+	static T* static_pointer_cast(U* ptr)
+	{
+		auto* result = static_cast<T*>(ptr);
+		if (!result)
+		{
+			return nullptr;
+		}
+		if constexpr (std::same_as<T, Derived> && std::same_as<U, void>)
+		{
+			if (!result->error.IsEmpty())
+			{
+				v8::Isolate::GetCurrent()->ThrowException(result->error);
+				result->error.Clear();
+			}
+			if (result->retire)
+			{
+				v8pp::class_<T, snapshot_casts>::unreference_external(v8::Isolate::GetCurrent(), result->retire);
+			}
+			if (result->retire_owner)
+			{
+				result->retire_owner(v8::Isolate::GetCurrent());
+			}
+		}
+		else if constexpr (std::same_as<T, Base>)
+		{
+			++result->adjustments;
+			if (std::same_as<U, void> && result->reject_final_cast)
+			{
+				return nullptr;
+			}
+		}
+		return result;
+	}
+};
+
+void test_failed_snapshot_cast()
+{
+	using Binding = v8pp::class_<snapshot_casts::Derived, snapshot_casts>;
+	int reads = 0;
+	int releases = 0;
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	v8pp::class_<snapshot_casts::Base, snapshot_casts> base(isolate);
+	base.const_property("value", [&reads](snapshot_casts::Base&) { return ++reads; });
+	Binding derived(isolate,
+		[&releases](v8::Isolate*, snapshot_casts::Derived* item)
+		{
+			++releases;
+			delete item;
+		});
+	derived.inherit<snapshot_casts::Base>();
+	for (bool raise : { true, false })
+	{
+		int adjustments = 0;
+		v8::Local<v8::Value> error;
+		if (raise)
+		{
+			error = v8::Object::New(isolate);
+		}
+		v8::TryCatch caught(isolate);
+		check_ex<std::runtime_error>(
+			"failed pointer casts prevent publication", [&] { Binding::create_object(isolate, error, adjustments); });
+		check("the original cast exception survives rollback",
+			raise ? caught.HasCaught() && caught.Exception() == error : !caught.HasCaught());
+		check_eq("an exception stops subsequent adjustments", adjustments, raise ? 0 : 2);
+		check_eq("failed casts skip the getter", reads, 0);
+		check_eq("failed casts each release one object", releases, raise ? 1 : 2);
+	}
+}
+
+void test_failed_receiver_cast()
+{
+	using Parent = v8pp::class_<snapshot_casts::Base, snapshot_casts>;
+	using Binding = v8pp::class_<snapshot_casts::Derived, snapshot_casts>;
+	struct Leaf : snapshot_casts::Derived
+	{
+		using Derived::Derived;
+	};
+	int reads = 0;
+	int adjustments = 0;
+	snapshot_casts::Derived item({}, adjustments);
+	snapshot_casts::Derived other({}, adjustments);
+	Leaf leaf({}, adjustments);
+	item.reject_final_cast = false;
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	Parent base(isolate);
+	base.property("value", [&reads](snapshot_casts::Base&) { return ++reads; });
+	Binding derived(isolate);
+	derived.inherit<snapshot_casts::Base>();
+	auto wrapper = Binding::reference_external(isolate, &item);
+	context.value("item", wrapper);
+	check("the host unwraps the live base", Parent::unwrap_object(isolate, wrapper) == &item);
+	check_eq("the inherited getter accepts a live receiver", run_script<int>(context, "item.value"), 1);
+
+	adjustments = 0;
+	auto error = v8::Object::New(isolate);
+	item.error = error;
+	context.value("original", error);
+	check("the inherited getter preserves the receiver cast exception", run_script<bool>(context, R"(
+		(() => {
+			try { item.value; } catch (error) { return error === original; }
+			return false;
+		})()
+	)"));
+	check_eq("a failed receiver cast skips the inherited getter", reads, 1);
+	check_eq("a failed receiver cast stops further pointer adjustments", adjustments, 0);
+
+	{
+		v8::TryCatch caught(isolate);
+		item.error = error;
+		check("a throwing host cast returns no base pointer", !Parent::unwrap_object(isolate, wrapper));
+		check("the host receives the original cast exception", caught.HasCaught() && caught.Exception() == error);
+		check_eq("a failed host cast stops further pointer adjustments", adjustments, 0);
+	}
+
+	// A saved base method can belong to a sibling outside the receiver's inheritance path.
+	struct Sibling : snapshot_casts::Base
+	{
+	};
+	using Owner = v8pp::class_<Sibling, snapshot_casts>;
+	Owner owner(isolate);
+	owner.inherit<snapshot_casts::Base>().function("read", v8pp::fast_fn<&snapshot_casts::Base::read>);
+	context.class_("Sibling", owner);
+	check_eq("a saved base method accepts a sibling receiver",
+		run_script<int>(context, "var saved = Sibling.prototype.read; saved.call(item)"), 1);
+	adjustments = 0;
+	item.retire_owner = &Owner::destroy;
+	check("a receiver cast cannot resume a revoked method", run_script<bool>(context, R"(
+		(() => {
+			try { saved.call(item); } catch (error) { return error instanceof Error; }
+			return false;
+		})()
+	)"));
+	check_eq("callback retirement stops further adjustments", adjustments, 0);
+	check_eq("callback retirement skips the saved method", item.member_reads, 1);
+	item.retire_owner = nullptr;
+
+	context.value("other", Binding::reference_external(isolate, &other));
+	item.retire = &other;
+	check_eq("unrelated retirement leaves the inherited getter live", run_script<int>(context, "item.value"), 2);
+	check("the adjustment retired the other wrapper", Binding::find_object(isolate, &other).IsEmpty());
+
+	adjustments = 0;
+	item.retire = &item;
+	check("retiring the receiver aborts the inherited read", run_script<bool>(context, R"(
+		(() => {
+			try { item.value; } catch (error) { return error instanceof Error; }
+			return false;
+		})()
+	)"));
+	check_eq("receiver retirement stops further pointer adjustments", adjustments, 0);
+	check_eq("receiver retirement skips the inherited getter", reads, 2);
+
+	// Returning to the host can drain a destructor queued during adjustment.
+	struct Trigger
+	{
+	};
+	using TriggerBinding = v8pp::class_<Trigger>;
+	TriggerBinding trigger(isolate,
+		[](v8::Isolate* iso, Trigger* ptr)
+		{
+			delete ptr;
+			Binding::destroy_objects(iso);
+		});
+	TriggerBinding::create_object(isolate);
+	other.reject_final_cast = false;
+	auto other_wrapper = Binding::reference_external(isolate, &other);
+	other.retire_owner = &TriggerBinding::destroy_objects;
+	auto* adjusted = Parent::unwrap_object(isolate, other_wrapper);
+	check("the deferred destructor retired the receiver", Binding::find_object(isolate, &other).IsEmpty());
+	check("the host cannot receive an object retired during dispatch cleanup", !adjusted);
+
+	using Child = v8pp::class_<Leaf, snapshot_casts>;
+	Child child(isolate);
+	child.inherit<snapshot_casts::Derived>();
+	context.value("leaf", Child::reference_external(isolate, &leaf));
+	check_eq("the getter accepts a receiver two levels down", run_script<int>(context, "leaf.value"), 3);
+	adjustments = 0;
+	leaf.retire_owner = &Binding::destroy;
+	check("retiring the intermediate class aborts the inherited read", run_script<bool>(context, R"(
+		(() => {
+			try { leaf.value; } catch (error) { return error instanceof Error; }
+			return false;
+		})()
+	)"));
+	check_eq("intermediate retirement stops the cast to the base", adjustments, 0);
+	check_eq("intermediate retirement skips the getter", reads, 3);
+}
+#endif
+
+template<typename Traits>
 void test_failed_host_wrapper_setup()
 {
 	struct Item
@@ -1423,6 +1889,16 @@ void test_class()
 	test_retired_constructor_arguments<v8pp::shared_ptr_traits>();
 	test_factory_retirement<v8pp::raw_ptr_traits>();
 	test_factory_retirement<v8pp::shared_ptr_traits>();
+	test_snapshot_temporaries<v8pp::raw_ptr_traits>();
+	test_snapshot_temporaries<v8pp::shared_ptr_traits>();
+	test_snapshot_registration<v8pp::raw_ptr_traits>();
+	test_snapshot_registration<v8pp::shared_ptr_traits>();
+	test_inherited_snapshot_retirement<v8pp::raw_ptr_traits>();
+	test_inherited_snapshot_retirement<v8pp::shared_ptr_traits>();
+#if V8PP_HEADER_ONLY
+	test_failed_snapshot_cast();
+	test_failed_receiver_cast();
+#endif
 	test_failed_host_wrapper_setup<v8pp::raw_ptr_traits>();
 	test_failed_host_wrapper_setup<v8pp::shared_ptr_traits>();
 	test_host_creation_pending_exception<v8pp::raw_ptr_traits>();
@@ -1434,6 +1910,9 @@ void test_class()
 
 	test_multiple_inheritance<v8pp::raw_ptr_traits>();
 	test_multiple_inheritance<v8pp::shared_ptr_traits>();
+
+	test_instance_snapshots<v8pp::raw_ptr_traits>();
+	test_instance_snapshots<v8pp::shared_ptr_traits>();
 
 	test_const_instance_in_module<v8pp::raw_ptr_traits>();
 	test_const_instance_in_module<v8pp::shared_ptr_traits>();

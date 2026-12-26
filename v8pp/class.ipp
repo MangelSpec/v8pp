@@ -270,14 +270,58 @@ V8PP_IMPL void object_registry<Traits>::rollback_factory_result(pointer_type con
 }
 
 template<typename Traits>
-V8PP_IMPL bool object_registry<Traits>::apply_const_properties(v8::Local<v8::Object> obj, pointer_type const& ext)
+V8PP_IMPL bool object_registry<Traits>::apply_const_properties(
+	v8::Local<v8::Object> obj, pointer_type const& ext, snapshot_scope const* derived)
 {
-	if (bases_.empty() && const_properties.empty())
+	if (retired || (bases_.empty() && const_properties.empty()))
 	{
 		return !retired;
 	}
-	// Converting a constant can run native code that retires its class or bases.
-	if (!bases_.empty())
+	snapshot_scope const scope{ *this, derived };
+	auto apply_base = [&](std::shared_ptr<class_info> const& base, cast_function cast)
+	{
+		if (!scope.live() || base->retired)
+		{
+			return false;
+		}
+		auto& registry = static_cast<object_registry&>(*base);
+		if constexpr (std::same_as<Traits, raw_ptr_traits> || std::same_as<Traits, shared_ptr_traits>)
+		{
+			if (registry.bases_.empty() && registry.const_properties.empty())
+			{
+				return true;
+			}
+			if constexpr (std::same_as<Traits, shared_ptr_traits>)
+			{
+				count_dispatch(&dispatch_counts::shared_owner_copies);
+				return registry.apply_const_properties(obj, pointer_type(ext, cast(ext.get())), &scope);
+			}
+			else
+			{
+				return registry.apply_const_properties(obj, cast(ext), &scope);
+			}
+		}
+		else
+		{
+			// A custom pointer adjustment can reenter before the inherited getter runs.
+			rethrow_scope errors(isolate_);
+			snapshot_scope const path{ registry, &scope };
+			cast_guard const guard{ path, errors.caught };
+			auto const adjusted = cast(ext, guard);
+			return adjusted && guard.live() && registry.apply_const_properties(obj, adjusted, &scope);
+		}
+	};
+
+	// Pin the base registrations before calling user code. Single inheritance needs no temporary vector.
+	if (bases_.size() == 1)
+	{
+		auto const& base = bases_.front();
+		if (!apply_base(base.info->shared_from_this(), base.cast))
+		{
+			return false;
+		}
+	}
+	else if (!bases_.empty())
 	{
 		std::vector<std::pair<std::shared_ptr<class_info>, cast_function>> bases;
 		bases.reserve(bases_.size());
@@ -287,28 +331,28 @@ V8PP_IMPL bool object_registry<Traits>::apply_const_properties(v8::Local<v8::Obj
 		}
 		for (auto const& [base, cast] : bases)
 		{
-			if (retired || base->retired)
-			{
-				return false;
-			}
-			auto const adjusted = [&ext, cast]
-			{
-				if constexpr (std::same_as<Traits, shared_ptr_traits>)
-				{
-					count_dispatch(&dispatch_counts::shared_owner_copies);
-					return pointer_type(ext, cast(ext.get()));
-				}
-				else
-				{
-					return cast(ext);
-				}
-			}();
-			if (!static_cast<object_registry&>(*base).apply_const_properties(obj, adjusted))
+			if (!apply_base(base, cast))
 			{
 				return false;
 			}
 		}
 	}
+
+	auto define = [&](auto const& property)
+	{
+		auto const& [name, get] = property;
+		auto value = get(isolate_, ext, scope);
+		return scope.live() && !value.IsEmpty() &&
+			obj->DefineOwnProperty(isolate_->GetCurrentContext(), v8pp::to_v8_name(isolate_, name), value,
+				   v8::PropertyAttribute(v8::ReadOnly | v8::DontDelete))
+				.FromMaybe(false) &&
+			scope.live();
+	};
+	if (const_properties.size() == 1)
+	{
+		return define(*const_properties.begin());
+	}
+	// A getter can add a property. Rehash preserves references but invalidates iterators.
 	std::vector<typename decltype(const_properties)::value_type const*> properties;
 	properties.reserve(const_properties.size());
 	for (auto const& property : const_properties)
@@ -317,17 +361,12 @@ V8PP_IMPL bool object_registry<Traits>::apply_const_properties(v8::Local<v8::Obj
 	}
 	for (auto const* property : properties)
 	{
-		auto const& [name, func] = *property;
-		auto value = func(isolate_, ext);
-		if (retired || value.IsEmpty() ||
-			!obj->DefineOwnProperty(isolate_->GetCurrentContext(), v8pp::to_v8_name(isolate_, name), value,
-					v8::PropertyAttribute(v8::ReadOnly | v8::DontDelete))
-				.FromMaybe(false))
+		if (!define(*property))
 		{
 			return false;
 		}
 	}
-	return !retired;
+	return scope.live();
 }
 
 template<typename Traits>
@@ -746,6 +785,128 @@ V8PP_IMPL v8::Local<v8::Object> overload_receiver(v8::Isolate* isolate, v8::Loca
 		return value.As<v8::Object>();
 	}
 	return {};
+}
+
+template<typename Traits>
+V8PP_IMPL bool object_registry<Traits>::cast_guard::live() const
+{
+	if (caught.HasCaught() || !path.live() || (callback && !callback->live()))
+	{
+		return false;
+	}
+	if (!source || retirements == native_dispatch_state::get(source->isolate_)->retirements)
+	{
+		return true;
+	}
+	// A different object may have retired. Recheck the original wrapper, never its delegate.
+	auto current = wrapper;
+	auto* registration = source->state_.find_registration(current, source->managed_wrappers_);
+	return registration && registration->registry == source && current == wrapper;
+}
+
+template<typename Traits>
+template<typename T, typename Result>
+V8PP_IMPL Result object_registry<Traits>::unwrap_custom(
+	v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper, external_data::pin const* callback)
+{
+	constexpr bool borrow = std::is_void_v<T>;
+	rethrow_scope errors(isolate_);
+	auto* registration = state_.find_registration(value, managed_wrappers_);
+	if (!registration || registration->registry->traits != traits)
+	{
+		return nullptr;
+	}
+	auto const* source = static_cast<object_registry const*>(registration->registry);
+	// Resolve and pin the complete path before entering a user cast. A cast can
+	// remove a base or the receiver, invalidating both the graph and its iterators.
+	struct step
+	{
+		snapshot_scope path;
+		step const* previous;
+		cast_function adjust;
+
+		bool apply(cast_pointer& ptr, cast_guard const& guard) const
+		{
+			if (!previous)
+			{
+				return true;
+			}
+			if (!previous->apply(ptr, guard))
+			{
+				return false;
+			}
+			ptr = adjust(ptr, guard);
+			return ptr && guard.live();
+		}
+	};
+	Result result = nullptr;
+	auto const visit = [&](auto const& self, object_registry const& node, step const* previous, cast_function adjust) -> bool
+	{
+		auto pin = node.shared_from_this();
+		step const current{ { node, previous ? &previous->path : nullptr }, previous, adjust };
+		if (&node != this)
+		{
+			auto const direct = std::ranges::find(node.bases_, this, &base_class_info::info);
+			if (direct != node.bases_.end())
+			{
+				return self(self, *this, &current, direct->cast);
+			}
+			for (auto const& base : node.bases_)
+			{
+				if (self(self, *base.info, &current, base.cast))
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		cast_guard const guard{ current.path, errors.caught, source, value, native_dispatch_state::get(isolate_)->retirements, callback };
+		// A user trait can retire the registration while inspecting its argument.
+		// Keep the pointer itself alive, including for traits taking a const reference.
+		if constexpr (std::same_as<pointer_type, std::shared_ptr<void>>)
+		{
+			count_dispatch(&dispatch_counts::shared_owner_copies);
+		}
+		auto object = std::get<pointer_type>(registration->owner);
+		if constexpr (borrow)
+		{
+			decltype(auto) id = Traits::pointer_id(std::as_const(object));
+			if (guard.live())
+			{
+				cast_pointer ptr = Traits::key(std::forward<decltype(id)>(id));
+				if (ptr && guard.live() && current.apply(ptr, guard))
+				{
+					result = Traits::pointer_id(ptr);
+				}
+			}
+		}
+		else
+		{
+			// Returning to the host may drain a destructor that retires the receiver.
+			native_dispatch_scope dispatch(isolate_);
+			if (object && guard.live() && current.apply(object, guard))
+			{
+				result = Traits::template static_pointer_cast<T>(std::move(object));
+			}
+		}
+		if (!guard.live())
+		{
+			if constexpr (borrow)
+			{
+				// Stop overload selection as well as ordinary dispatch.
+				throw std::runtime_error("native receiver changed during pointer adjustment");
+			}
+			result = nullptr;
+		}
+		return true;
+	};
+	visit(visit, *source, nullptr, nullptr);
+	if (result && registered_wrapper)
+	{
+		*registered_wrapper = value.As<v8::Object>();
+	}
+	return result;
 }
 
 template<typename Traits>

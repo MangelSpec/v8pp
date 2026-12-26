@@ -56,6 +56,25 @@ struct class_info : std::enable_shared_from_this<class_info>
 	static std::string class_name(type_info const& type, type_info const& traits);
 };
 
+// Each registry on an inheritance path must survive reentrant user code.
+struct snapshot_scope
+{
+	class_info const& binding;
+	snapshot_scope const* derived;
+
+	[[nodiscard]] bool live() const noexcept
+	{
+		for (auto* scope = this; scope; scope = scope->derived)
+		{
+			if (scope->binding.retired)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+};
+
 struct wrapper_registration
 {
 	using owner_type = std::variant<void*, std::shared_ptr<void>>;
@@ -106,7 +125,19 @@ public:
 	// The built-in shared owner stays pinned while the cast graph adjusts the address.
 	using cast_traits = std::conditional_t<std::same_as<Traits, shared_ptr_traits>, raw_ptr_traits, Traits>;
 	using cast_pointer = typename cast_traits::pointer_type;
-	using cast_function = cast_pointer (*)(cast_pointer const&);
+	struct cast_guard
+	{
+		snapshot_scope const& path;
+		v8::TryCatch const& caught;
+		object_registry const* source = nullptr;
+		v8::Local<v8::Value> wrapper{};
+		size_t retirements = 0;
+		external_data::pin const* callback = nullptr;
+
+		[[nodiscard]] bool live() const;
+	};
+	using custom_cast = cast_pointer (*)(cast_pointer const&, cast_guard const&);
+	using cast_function = std::conditional_t<std::same_as<cast_traits, raw_ptr_traits>, cast_pointer (*)(cast_pointer const&), custom_cast>;
 
 	object_registry(classes& state, v8::Isolate* isolate, type_info const& type, dtor_function&& dtor);
 
@@ -184,8 +215,11 @@ public:
 	// The caller owns the handle scope, including the exact wrapper retained by an iterator.
 	pointer_type unwrap_object(v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper = nullptr);
 	void* borrow_receiver(v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper);
+	template<typename T, typename Result>
+	Result unwrap_custom(v8::Local<v8::Value> value, v8::Local<v8::Object>* registered_wrapper, external_data::pin const* callback);
 
-	std::unordered_map<std::string, std::function<v8::Local<v8::Value>(v8::Isolate*, pointer_type)>> const_properties;
+	using snapshot_getter = std::function<v8::Local<v8::Value>(v8::Isolate*, pointer_type, snapshot_scope const&)>;
+	std::unordered_map<std::string, snapshot_getter> const_properties;
 
 private:
 	struct external_replacement;
@@ -227,7 +261,7 @@ private:
 	v8::Local<v8::Object> wrap_object(pointer_type const& object, size_t size, external_replacement const* replacement = nullptr);
 	void detach_object(object_id id);
 	void reset_object(std::unique_ptr<wrapped_object> wrapped);
-	bool apply_const_properties(v8::Local<v8::Object> obj, pointer_type const& ext);
+	bool apply_const_properties(v8::Local<v8::Object> obj, pointer_type const& ext, snapshot_scope const* derived = nullptr);
 	bool owns_new_factory_result(object_id id) const;
 	void rollback_factory_result(pointer_type const& object, size_t size);
 
@@ -357,7 +391,14 @@ T* borrow_receiver(external_data::pin const& callback, v8::Local<v8::Value> valu
 		binding = &classes::find<Traits>(callback.isolate(), type_id<T>());
 	}
 	auto& registry = *static_cast<object_registry<Traits>*>(binding);
-	return static_cast<T*>(registry.borrow_receiver(value, wrapper));
+	if constexpr (std::same_as<typename object_registry<Traits>::cast_traits, raw_ptr_traits>)
+	{
+		return static_cast<T*>(registry.borrow_receiver(value, wrapper));
+	}
+	else
+	{
+		return static_cast<T*>(registry.template unwrap_custom<void, void*>(value, wrapper, &callback));
+	}
 }
 
 // A base-class member can be exposed on the derived class's native receiver.
@@ -800,8 +841,23 @@ public:
 		auto& base = detail::classes::find<Traits>(isolate(), detail::type_id<U>());
 		using cast_traits = typename object_registry::cast_traits;
 		using cast_pointer = typename object_registry::cast_pointer;
-		class_info_.add_base(base, [](cast_pointer const& ptr)
-			{ return cast_pointer{ cast_traits::template static_pointer_cast<U>(cast_traits::template static_pointer_cast<T>(ptr)) }; });
+		if constexpr (std::same_as<cast_traits, raw_ptr_traits>)
+		{
+			class_info_.add_base(base, [](cast_pointer const& ptr) -> cast_pointer { return static_cast<U*>(static_cast<T*>(ptr)); });
+		}
+		else
+		{
+			class_info_.add_base(base,
+				[](cast_pointer const& ptr, typename object_registry::cast_guard const& guard) -> cast_pointer
+				{
+					auto typed = cast_traits::template static_pointer_cast<T>(ptr);
+					if (!typed || !guard.live())
+					{
+						return {};
+					}
+					return cast_pointer{ cast_traits::template static_pointer_cast<U>(std::move(typed)) };
+				});
+		}
 		class_info_.js_function_template()->Inherit(base.class_function_template());
 		return *this;
 	}
@@ -1058,26 +1114,53 @@ public:
 		return *this;
 	}
 
-	/// Set value as a read-only constant, once by the class instance
+	/// Evaluate the field or getter once for each new wrapper.
 	template<typename GetFunction>
 	class_& const_property(std::string_view name, GetFunction&& get)
 	{
 		using Getter = std::decay_t<GetFunction>;
 		static_assert(std::invocable<Getter const&, T&>, "GetFunction must be callable on a bound instance");
-		class_info_.const_properties.emplace(name,
-			[get = std::forward<GetFunction>(get), &registry = class_info_](v8::Isolate* isolate, pointer_type obj) -> v8::Local<v8::Value>
+		auto* iso = isolate();
+		detail::native_dispatch_scope dispatch(iso);
+		auto registry = class_info_.shared_from_this();
+		detail::rethrow_scope registration_errors(iso);
+		// Copying a getter can change its source name or retire the registration.
+		std::string key(name);
+		typename object_registry::snapshot_getter snapshot{ [get = std::forward<GetFunction>(get)](v8::Isolate* isolate, pointer_type obj,
+																detail::snapshot_scope const& scope) -> v8::Local<v8::Value>
 			{
-				// The registry is pinned by wrap_this or the inherited-property snapshot.
-				auto typed_obj = Traits::template static_pointer_cast<T>(std::move(obj));
 				detail::rethrow_scope errors(isolate);
-				decltype(auto) value = std::invoke(get, *typed_obj);
-				if (errors.caught.HasCaught() || registry.retired)
+				auto typed_obj = Traits::template static_pointer_cast<T>(std::move(obj));
+				if (errors.caught.HasCaught() || !typed_obj || !scope.live())
 				{
 					return {};
 				}
-				v8::Local<v8::Value> result = to_v8(isolate, std::forward<decltype(value)>(value));
-				return errors.caught.HasCaught() ? v8::Local<v8::Value>{} : result;
-			});
+				auto convert_result = [isolate, &errors, &scope](auto&& value) -> v8::Local<v8::Value>
+				{
+					if (errors.caught.HasCaught() || !scope.live())
+					{
+						return {};
+					}
+					return to_v8(isolate, std::forward<decltype(value)>(value));
+				};
+				v8::Local<v8::Value> result;
+				if constexpr (std::is_member_pointer_v<Getter>)
+				{
+					result = convert_result(std::invoke(get, *typed_obj));
+				}
+				else
+				{
+					// Implicit argument temporaries must survive until conversion is finished.
+					result = convert_result(get(*typed_obj));
+				}
+				// Argument and result destructors can raise an exception or retire a class.
+				return errors.caught.HasCaught() || !scope.live() ? v8::Local<v8::Value>{} : result;
+			} };
+		if (registration_errors.caught.HasCaught() || registry->retired)
+		{
+			throw std::runtime_error("native class changed during snapshot registration");
+		}
+		class_info_.const_properties.emplace(std::move(key), std::move(snapshot));
 		return *this;
 	}
 
@@ -1211,7 +1294,15 @@ public:
 	{
 		v8::HandleScope scope(isolate);
 		detail::count_dispatch(&detail::dispatch_counts::expected_class_lookups);
-		return Traits::template static_pointer_cast<T>(detail::classes::find<Traits>(isolate, detail::type_id<T>()).unwrap_object(value));
+		auto& registry = detail::classes::find<Traits>(isolate, detail::type_id<T>());
+		if constexpr (std::same_as<typename object_registry::cast_traits, raw_ptr_traits>)
+		{
+			return Traits::template static_pointer_cast<T>(registry.unwrap_object(value));
+		}
+		else
+		{
+			return registry.template unwrap_custom<T, object_pointer_type>(value, nullptr, nullptr);
+		}
 	}
 
 	/// Create a wrapped C++ object and import it into JavaScript
