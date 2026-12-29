@@ -1115,6 +1115,92 @@ V8PP_IMPL wrapper_registration* classes::find_registration(
 	return nullptr;
 }
 
+V8PP_IMPL void classes::retain_parent(v8::Isolate* isolate, v8::Local<v8::Object> child, v8::Local<v8::Object> parent)
+{
+	auto* state = instance(operation::get, isolate);
+	auto context = isolate->GetCurrentContext();
+	v8::Isolate::SuppressMicrotaskExecutionScope suppress(isolate, context->GetMicrotaskQueue());
+	auto const managed = has_managed_wrappers(isolate);
+	v8::Local<v8::Value> value = child;
+	auto* member = state->find_registration(value, managed, {});
+	value = parent;
+	auto* owner = state->find_registration(value, managed, {});
+	if (!member || member->registry->kind != class_info::pointer_kind::raw)
+	{
+		throw std::runtime_error("reference_internal requires a borrowed member");
+	}
+
+	auto& links = state->internal_refs_;
+	auto& link = links[member];
+	if (link.parent)
+	{
+		if (link.parent != owner)
+		{
+			throw std::runtime_error("member already belongs to another receiver");
+		}
+		return;
+	}
+	auto& registry = *static_cast<object_registry<raw_ptr_traits>*>(member->registry);
+	auto* id = std::get<void*>(member->owner);
+	if (registry.objects_.at(id).receipt->size)
+	{
+		throw std::runtime_error("reference_internal cannot borrow an owned object");
+	}
+	if (!owner)
+	{
+		// The getter retired its receiver before this member could be linked.
+		registry.detach_object(id);
+		throw std::runtime_error("reference_internal receiver was retired during the getter");
+	}
+	for (auto* ancestor = owner; ancestor;)
+	{
+		if (ancestor == member)
+		{
+			throw std::runtime_error("cyclic reference_internal ownership");
+		}
+		auto const next = links.find(ancestor);
+		ancestor = next == links.end() ? nullptr : next->second.parent;
+	}
+
+	// Only the child wrapper holds a strong V8 reference. The registry must not root the pair.
+	if (state->parent_key_.IsEmpty())
+	{
+		state->parent_key_.Reset(isolate, v8::Private::New(isolate));
+	}
+	if (!child->SetPrivate(context, state->parent_key_.Get(isolate), parent).FromMaybe(false))
+	{
+		throw std::runtime_error("could not retain the parent wrapper");
+	}
+	links[owner].children.push_back(member);
+	link.parent = owner;
+}
+
+V8PP_IMPL void classes::detach_internal(wrapper_registration* registration)
+{
+	// Explicit removal can retire a parent even while JavaScript still holds a member.
+	auto link = internal_refs_.extract(registration);
+	if (!link)
+	{
+		return;
+	}
+	if (auto* parent = link.mapped().parent)
+	{
+		if (auto owner = internal_refs_.find(parent); owner != internal_refs_.end())
+		{
+			std::erase(owner->second.children, registration);
+		}
+	}
+	for (auto* member : link.mapped().children)
+	{
+		// Bulk teardown clears all registry pointers before resetting individual receipts.
+		if (member->registry)
+		{
+			auto& registry = *static_cast<object_registry<raw_ptr_traits>*>(member->registry);
+			registry.detach_object(std::get<void*>(member->owner));
+		}
+	}
+}
+
 V8PP_IMPL v8::Local<v8::Object> overload_receiver(v8::Isolate* isolate, v8::Local<v8::Object> receiver)
 {
 	auto* state = classes::instance(classes::operation::get, isolate);
@@ -1314,6 +1400,10 @@ V8PP_IMPL void object_registry<Traits>::reset_object(std::unique_ptr<wrapped_obj
 	++native_dispatch_state::get(isolate_)->retirements;
 	assert(!wrapped->registration->registry && "Remove the registry link before releasing the owner");
 	assert(!wrapped->weak_handle && "Reset the weak handle before releasing the owner");
+	if (!state_.internal_refs_.empty())
+	{
+		state_.detach_internal(wrapped->registration);
+	}
 	pointer_type object = std::get<pointer_type>(std::move(wrapped->registration->owner));
 	wrapped->registration->owner.template emplace<0>(nullptr);
 	if (!wrapped->portable_cell.IsEmpty())
@@ -1441,6 +1531,7 @@ V8PP_IMPL void classes::remove_all(v8::Isolate* isolate)
 	classes_info retired;
 	retired.swap(info->classes_);
 	info->portable_key_.Reset();
+	info->parent_key_.Reset();
 	for (auto& [id, registry] : retired)
 	{
 		registry->retire();

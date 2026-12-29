@@ -345,6 +345,37 @@ or null pointer respectively.
 A `class_` instance borrows its registration. Stop using it after `destroy`
 or isolate-wide [cleanup](context.md#disposing-a-borrowed-isolate).
 
+### Borrowed members
+
+Use `reference_internal` on a read-only property when the returned object
+is part of its receiver. For example, a script can save a meter's reading
+and drop its last direct reference to the meter.
+
+```cpp
+struct Meter
+{
+    Reading reading{};
+
+    v8::Local<v8::Object> get_reading(v8::Isolate* isolate)
+    {
+        return v8pp::class_<Reading>::reference_external(isolate, &reading);
+    }
+};
+
+v8pp::class_<Reading> reading(isolate);
+v8pp::shared_class<Meter> meter(isolate);
+meter.property("reading", &Meter::get_reading, v8pp::reference_internal);
+```
+
+The getter returns a live, borrowed raw-pointer wrapper. That wrapper keeps
+the original receiver reachable and can have only one parent. Repeated reads
+reuse it. Once neither wrapper is reachable, V8 can collect both. Removing
+the parent registration explicitly also invalidates its member wrappers.
+
+The member must stay at a stable address for the parent's lifetime. A
+host that owns a raw parent must still unregister it before destroying it.
+Calling the native getter directly bypasses the property policy.
+
 ### Auto-wrapping objects
 
 Enable `auto_wrap_objects()` for a copyable class returned by value.

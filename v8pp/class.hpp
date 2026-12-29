@@ -276,6 +276,7 @@ public:
 	std::vector<std::unique_ptr<snapshot_property>> const_properties;
 
 private:
+	friend class classes;
 	struct external_replacement;
 	template<bool Borrow>
 	std::conditional_t<Borrow, void*, pointer_type> unwrap(wrapper_registration const& registration);
@@ -399,6 +400,7 @@ public:
 	static object_registry<Traits>& find(v8::Isolate* isolate, type_info const& type);
 
 	static void remove_all(v8::Isolate* isolate);
+	static void retain_parent(v8::Isolate* isolate, v8::Local<v8::Object> child, v8::Local<v8::Object> parent);
 
 private:
 	friend void dispose_native_registrations(v8::Isolate*, std::exception_ptr*);
@@ -409,6 +411,15 @@ private:
 
 	using classes_info = std::unordered_map<uintptr_t, std::shared_ptr<class_info>>;
 	classes_info classes_;
+	// Only participating registrations need links. These pointers never root JavaScript objects.
+	struct internal_links
+	{
+		wrapper_registration* parent = nullptr;
+		std::vector<wrapper_registration*> children;
+	};
+	std::unordered_map<wrapper_registration*, internal_links> internal_refs_;
+	v8::Global<v8::Private> parent_key_;
+	void detach_internal(wrapper_registration* registration);
 	v8::Global<v8::Private> wrapper_marker_;
 	v8::Global<v8::Private> portable_key_;
 	v8::Global<v8::ObjectTemplate> portable_template_;
@@ -812,6 +823,12 @@ struct to_primitive_invoker
 
 } // namespace detail
 
+/// Keep the receiver alive while a borrowed member returned by a property is reachable.
+struct reference_internal_t
+{
+};
+inline constexpr reference_internal_t reference_internal{};
+
 /// Accesses a class registration while its isolate is entered and locked.
 /// The registration is borrowed and expires on destroy() or isolate-wide cleanup().
 template<typename T, typename Traits = raw_ptr_traits>
@@ -1145,9 +1162,27 @@ public:
 		return *this;
 	}
 
+	/// Bind a read-only getter returning a reference_external wrapper for a member.
+	template<typename GetFunction>
+	class_& property(std::string_view name, GetFunction&& get, reference_internal_t)
+	{
+		using Getter = detail::class_callable<T, GetFunction>;
+		static_assert(detail::function_with_object<Getter, T>, "reference_internal requires an instance getter");
+		static_assert(std::same_as<typename detail::function_traits<Getter>::return_type, v8::Local<v8::Object>>,
+			"reference_internal requires a borrowed object wrapper");
+
+		v8::HandleScope scope(isolate());
+		auto data = detail::external_data::set(isolate(), Getter(std::forward<GetFunction>(get)), &class_info_.callbacks);
+		auto getter = v8::FunctionTemplate::New(isolate(), &internal_property_get<Getter>, data, {}, 0, v8::ConstructorBehavior::kThrow);
+		class_info_.js_function_template()->PrototypeTemplate()->SetAccessorProperty(
+			v8pp::to_v8_name(isolate(), name), getter, {}, v8::PropertyAttribute(v8::ReadOnly | v8::DontDelete));
+		return *this;
+	}
+
 	/// Set read/write class property with getter and setter
 	template<typename GetFunction, typename SetFunction = detail::none>
-	requires(!is_fast_function<std::decay_t<GetFunction>>::value && !std::same_as<std::decay_t<SetFunction>, v8::SideEffectType>)
+	requires(!is_fast_function<std::decay_t<GetFunction>>::value && !std::same_as<std::decay_t<SetFunction>, v8::SideEffectType> &&
+		!std::same_as<std::decay_t<SetFunction>, reference_internal_t>)
 	class_& property(std::string_view name, GetFunction&& get, SetFunction&& set = {},
 		v8::SideEffectType getter_effect = v8::SideEffectType::kHasSideEffect)
 	{
@@ -1561,6 +1596,53 @@ private:
 	{
 		detail::external_data::result_scope::check(isolate);
 		return detail::classes::find<Traits>(isolate, detail::type_id<T>()).find_v8_object_by_id(id);
+	}
+
+	template<typename Getter>
+	static void internal_property_get(v8::FunctionCallbackInfo<v8::Value> const& args)
+	{
+		auto* isolate = args.GetIsolate();
+		detail::rethrow_scope errors(isolate);
+		try
+		{
+			detail::native_dispatch_scope dispatch(isolate);
+			detail::external_data::pin callback(args.Data());
+			detail::conversion_guard guard{ callback, errors.caught };
+			auto* self = detail::borrow_receiver<T, Traits>(callback, args.This(), &guard.wrapper);
+			if (!self)
+			{
+				throw std::runtime_error("accessing property on non-existent C++ object");
+			}
+			auto& getter = callback.get<Getter>();
+			detail::external_data::result_scope conversion(callback);
+			v8::Local<v8::Object> child;
+			if constexpr (std::invocable<Getter&, T&, v8::Isolate*>)
+			{
+				child = std::invoke(getter, *self, isolate);
+			}
+			else
+			{
+				child = std::invoke(getter, *self);
+			}
+			if (errors.caught.HasCaught())
+			{
+				return;
+			}
+			detail::classes::retain_parent(isolate, child, guard.wrapper);
+			guard.check<T, Traits>();
+			args.GetReturnValue().Set(child);
+		}
+		catch (std::exception const& ex)
+		{
+			if (!errors.caught.HasCaught())
+			{
+				throw_ex(isolate, ex.what());
+			}
+		}
+		catch (...)
+		{
+			detail::throw_unknown_exception(isolate, errors.caught);
+		}
 	}
 
 	template<typename Function, typename... Defaults>

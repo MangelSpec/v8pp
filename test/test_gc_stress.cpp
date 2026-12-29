@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <string>
 
 #if V8PP_ENABLE_MANAGED_WRAPPERS
@@ -105,6 +106,117 @@ void test_repeated_reference(typename Traits::template object_pointer_type<GCObj
 	auto object = Binding::unwrap_object(isolate, owned);
 	check_ex<std::runtime_error>("references cannot take over an owned object", [&] { Binding::reference_external(isolate, object); });
 	check("the owned wrapper is unchanged", Binding::find_object(isolate, object) == owned);
+}
+
+struct Meter
+{
+	GCObj reading{ 17 };
+
+	v8::Local<v8::Object> get_reading(v8::Isolate* isolate) { return v8pp::class_<GCObj>::reference_external(isolate, &reading); }
+};
+
+template<typename Traits>
+void test_reference_internal()
+{
+	struct Label
+	{
+		int id = 3;
+	};
+	struct Device
+		: Label
+		, Meter
+	{
+	};
+
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	v8pp::class_<GCObj> reading(isolate);
+	reading.function("get", &GCObj::get);
+	v8pp::class_<Meter, Traits> meter(isolate);
+	meter.property("reading", &Meter::get_reading, v8pp::reference_internal);
+	v8pp::class_<Device, Traits> device(isolate);
+	device.template inherit<Meter>().template ctor<>();
+	context.class_("Device", device);
+
+	int const before = GCObj::instance_count;
+	{
+		v8::HandleScope locals(isolate);
+		check("a delegate and the inherited getter share the same member", run_script<bool>(context, R"(
+			var saved;
+			(() => {
+				const source = new Device();
+				const delegate = Object.create(source);
+				saved = delegate.reading;
+				Object.setPrototypeOf(delegate, null);
+				return saved === source.reading && Object.keys(saved).length === 0;
+			})()
+		)"));
+	}
+	force_gc(isolate);
+	check_eq("the member retains the original receiver", GCObj::instance_count.load(), before + 1);
+	check_eq("the member remains usable after collection", run_script<int>(context, "saved.get()"), 17);
+	run_script<bool>(context, "saved = null; true");
+	force_gc(isolate);
+	check_eq("dropping the member releases its owner", GCObj::instance_count.load(), before);
+}
+
+void test_internal_retirement()
+{
+	using Owner = v8pp::class_<Meter>;
+	using Member = v8pp::class_<GCObj>;
+	Meter first, second;
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	Member member(isolate);
+	member.fast_property<&GCObj::get>("value");
+	Owner owner(isolate);
+	owner.property("reading", &Meter::get_reading, v8pp::reference_internal)
+		.property(
+			"alias", [&first, isolate](Meter&) { return first.get_reading(isolate); }, v8pp::reference_internal)
+		.property(
+			"owned", [isolate](Meter&) { return Member::create_object(isolate, 12); }, v8pp::reference_internal)
+		.property(
+			"fail",
+			[isolate](Meter&)
+			{
+				isolate->ThrowException(v8::Integer::New(isolate, 42));
+				return v8::Local<v8::Object>{};
+			},
+			v8pp::reference_internal)
+		.property(
+			"retire",
+			[isolate](Meter& self)
+			{
+				auto result = self.get_reading(isolate);
+				Owner::unreference_external(isolate, &self);
+				return result;
+			},
+			v8pp::reference_internal);
+	context.value("first", Owner::reference_external(isolate, &first));
+	context.value("second", Owner::reference_external(isolate, &second));
+	auto saved = context.run_script("first.reading");
+	check("a getter exception keeps its identity", run_script<bool>(context, "try { first.fail; false } catch (e) { e === 42 }"));
+	check("an owned object cannot become a borrowed member", run_script<bool>(context, "try { first.owned; false } catch { true }"));
+	check("a second owner cannot steal a live member", run_script<bool>(context, R"(
+		(() => { try { second.alias; } catch { return first.reading.value === 17; } return false; })()
+	)"));
+	Owner::unreference_external(isolate, &first);
+	check("removing the parent invalidates a saved member", !Member::unwrap_object(isolate, saved));
+	context.value("again", Owner::reference_external(isolate, &first));
+	auto fresh = context.run_script("again.reading");
+	check("address reuse gives a new member wrapper", fresh != saved && Member::unwrap_object(isolate, fresh) == &first.reading);
+	check("a getter cannot return a member of a retired receiver", run_script<bool>(context, R"(
+		(() => { try { again.retire; } catch { return true; } return false; })()
+	)"));
+	check("retirement during a getter revokes the existing member", !Member::unwrap_object(isolate, fresh));
+	check("a first read can also retire the parent", run_script<bool>(context, "try { second.retire; false } catch { true }"));
+	check("the failed first read leaves no borrowed registration", Member::find_object(isolate, &second.reading).IsEmpty());
+	context.value("second", Owner::reference_external(isolate, &second));
+	auto last = context.run_script("second.reading");
+	Owner::destroy_objects(isolate);
+	check("bulk removal revokes borrowed members", !Member::unwrap_object(isolate, last));
 }
 
 template<typename Traits>
@@ -317,6 +429,31 @@ enum class callback_cleanup
 	dispose,
 	during_dispatch,
 };
+
+void test_internal_between_weak_passes()
+{
+	WeakPasses passes;
+	Meter native;
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	v8::Global<v8::Object> witness;
+	v8pp::class_<GCObj> member(isolate);
+	v8pp::class_<Meter> parent(isolate);
+	parent.property("reading", &Meter::get_reading, v8pp::reference_internal);
+	context.value("meter", parent.reference_external(isolate, &native));
+	{
+		v8::HandleScope locals(isolate);
+		passes.watch(isolate, witness, context.run_script("meter.reading").As<v8::Object>());
+	}
+	passes.reach_first_pass(isolate);
+	auto replacement = context.run_script("meter.reading");
+	force_gc(isolate);
+	check(
+		"the previous member's second pass preserves its replacement", passes.second && replacement == context.run_script("meter.reading"));
+	parent.unreference_external(isolate, &native);
+	check("the replacement still depends on the parent", !member.unwrap_object(isolate, replacement));
+}
 
 void test_callback_cleanup_between_weak_passes(callback_cleanup mode)
 {
@@ -686,6 +823,9 @@ void test_gc_stress()
 		test_repeated_reference<v8pp::raw_ptr_traits>(&item);
 		test_repeated_reference<v8pp::shared_ptr_traits>(std::make_shared<GCObj>(42));
 	}
+	test_reference_internal<v8pp::raw_ptr_traits>();
+	test_reference_internal<v8pp::shared_ptr_traits>();
+	test_internal_retirement();
 	test_gc_stress_bulk<v8pp::raw_ptr_traits>();
 	test_gc_stress_bulk<v8pp::shared_ptr_traits>();
 
@@ -700,6 +840,7 @@ void test_gc_stress()
 	test_pending_collection_with_explicit_destruction<v8pp::raw_ptr_traits>();
 	test_pending_collection_with_explicit_destruction<v8pp::shared_ptr_traits>();
 #if V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION == 9 && V8_BUILD_NUMBER == 202 && V8_PATCH_LEVEL == 28
+	test_internal_between_weak_passes();
 	test_callback_cleanup_between_weak_passes(callback_cleanup::reset);
 	test_callback_cleanup_between_weak_passes(callback_cleanup::dispose);
 	test_callback_cleanup_between_weak_passes(callback_cleanup::during_dispatch);
