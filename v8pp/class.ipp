@@ -657,15 +657,29 @@ V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_this(
 template<typename Traits>
 V8PP_IMPL v8::Local<v8::Object> object_registry<Traits>::wrap_external(pointer_type const& object, size_t size)
 {
-	if constexpr (std::same_as<Traits, shared_ptr_traits>)
+	if constexpr (std::same_as<Traits, raw_ptr_traits> || std::same_as<Traits, shared_ptr_traits>)
 	{
-		auto const position = size ? objects_.find(Traits::pointer_id(object)) : objects_.end();
+		// A raw import transfers ownership and must always create a new registration.
+		if (size && std::same_as<Traits, raw_ptr_traits>)
+		{
+			return wrap_object(object, size);
+		}
+		auto const position = objects_.find(Traits::pointer_id(object));
 		if (position != objects_.end())
 		{
 			auto& receipt = *position->second.receipt;
-			auto const& owner = std::get<pointer_type>(receipt.registration->owner);
-			if (!receipt.previous || receipt.replacement || !object.use_count() || (receipt.size && receipt.size != size) ||
-				object.owner_before(owner) || owner.owner_before(object))
+			bool compatible = !receipt.replacement && (!receipt.size || receipt.size == size);
+			if constexpr (std::same_as<Traits, shared_ptr_traits>)
+			{
+				auto const& owner = std::get<pointer_type>(receipt.registration->owner);
+				compatible = compatible && object.use_count() && !object.owner_before(owner) && !owner.owner_before(object);
+			}
+			if (compatible && !size && receipt.weak_handle)
+			{
+				return receipt.weak_handle->Get(isolate_);
+			}
+			// Only the first weak pass can leave a replaceable registration.
+			if (!compatible || !receipt.previous)
 			{
 				throw std::runtime_error(class_name() + " duplicate object " + pointer_str(receipt.id));
 			}

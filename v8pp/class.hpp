@@ -1451,15 +1451,15 @@ public:
 	/// Template for the JavaScript constructor. Requires an active HandleScope.
 	v8::Local<v8::FunctionTemplate> js_function_template() { return class_info_.js_function_template(); }
 
-	/// Create JavaScript object which references externally created C++ class.
-	/// It will not take ownership of the C++ pointer.
+	/// Return the live wrapper for a borrowed object or create one.
+	/// Shared pointers must have the same owner. Raw pointers remain owned by the caller.
 	static v8::Local<v8::Object> reference_external(v8::Isolate* isolate, object_pointer_type const& ext)
 	{
 		detail::external_data::result_scope::check(isolate);
 		return detail::classes::find<Traits>(isolate, detail::type_id<T>()).wrap_external(ext, 0);
 	}
 
-	/// Remove external reference from JavaScript
+	/// Invalidate the registration for all consumers, regardless of the number of references.
 	static void unreference_external(v8::Isolate* isolate, object_pointer_type const& ext)
 	{
 		return detail::classes::find<Traits>(isolate, detail::type_id<T>()).remove_object(Traits::pointer_id(ext));

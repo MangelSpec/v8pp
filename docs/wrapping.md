@@ -332,8 +332,16 @@ The registration keeps a strong reference, including for `reference_external`.
 Removing the wrapper releases the binding's reference. Other shared owners
 can keep the object alive.
 
-Use `find_object` to look up an existing wrapper and `unwrap_object` to get
-the native pointer. Check for an empty handle or null pointer respectively.
+For raw and shared pointers, repeated `reference_external` calls for the same
+object and class binding return the same live borrowed wrapper. If V8 has
+collected it, the next call creates a new wrapper. Shared pointers must
+share the same control block. An imported object cannot be borrowed this way.
+Dropping one handle leaves other consumers' handles valid. Call
+`unreference_external` once to invalidate the whole registration.
+
+Use `find_object` to look up an existing wrapper without creating one.
+Use `unwrap_object` to get the native pointer. Check for an empty handle
+or null pointer respectively.
 A `class_` instance borrows its registration. Stop using it after `destroy`
 or isolate-wide [cleanup](context.md#disposing-a-borrowed-isolate).
 

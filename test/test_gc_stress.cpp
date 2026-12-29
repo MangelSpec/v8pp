@@ -70,6 +70,44 @@ void force_gc(v8::Isolate* isolate, bool drain = true)
 }
 
 template<typename Traits>
+void test_repeated_reference(typename Traits::template object_pointer_type<GCObj> const& native)
+{
+	using Binding = v8pp::class_<GCObj, Traits>;
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	Binding binding(isolate);
+	binding.function("get", &GCObj::get);
+	{
+		v8::HandleScope consumers(isolate);
+		context.value("first", Binding::reference_external(isolate, native));
+		context.value("second", Binding::reference_external(isolate, native));
+		check("both consumers share a wrapper", run_script<bool>(context, "first === second"));
+		check("one consumer releases its reference", run_script<bool>(context, "first = null; second !== first"));
+	}
+	force_gc(isolate);
+	check_eq("the remaining consumer keeps its wrapper alive", run_script<int>(context, "second.get()"), native->get());
+	auto saved = context.run_script("second");
+	check("a later reference returns the surviving wrapper", Binding::reference_external(isolate, native) == saved);
+	if constexpr (std::same_as<Traits, v8pp::shared_ptr_traits>)
+	{
+		std::shared_ptr<GCObj> other(std::make_shared<int>(), native.get());
+		check_ex<std::runtime_error>("live references require the same owner", [&] { Binding::reference_external(isolate, other); });
+	}
+
+	Binding::unreference_external(isolate, native);
+	check("one explicit removal invalidates all references", !Binding::unwrap_object(isolate, saved));
+	auto fresh = Binding::reference_external(isolate, native);
+	check("re-registration leaves old references invalid", !fresh.IsEmpty() && fresh != saved && !Binding::unwrap_object(isolate, saved));
+	Binding::unreference_external(isolate, native);
+
+	auto owned = Binding::create_object(isolate, 23);
+	auto object = Binding::unwrap_object(isolate, owned);
+	check_ex<std::runtime_error>("references cannot take over an owned object", [&] { Binding::reference_external(isolate, object); });
+	check("the owned wrapper is unchanged", Binding::find_object(isolate, object) == owned);
+}
+
+template<typename Traits>
 void test_gc_stress_bulk()
 {
 	GCObj::instance_count = 0;
@@ -349,13 +387,17 @@ void test_explicit_destruction_between_weak_passes()
 			++releases;
 			Traits::destroy(ptr);
 		});
+	Pointer native;
 	{
 		v8::HandleScope wrapper_scope(isolate);
-		passes.watch(isolate, witness, Binding::create_object(isolate, 7));
+		auto wrapper = Binding::create_object(isolate, 7);
+		native = Binding::unwrap_object(isolate, wrapper);
+		passes.watch(isolate, witness, wrapper);
 	}
 
 	passes.reach_first_pass(isolate);
 	check_eq("first-pass collection leaves native destruction to the owner", releases, 0);
+	check_ex<std::runtime_error>("a pending owned object cannot be borrowed", [&] { Binding::reference_external(isolate, native); });
 
 	Binding::destroy_objects(isolate);
 	check("explicit retirement ran before the weak second pass", !passes.second);
@@ -363,6 +405,37 @@ void test_explicit_destruction_between_weak_passes()
 	force_gc(isolate);
 	check("the queued weak second pass was processed", passes.second);
 	check_eq("the late weak callback does not repeat native destruction", releases, 1);
+}
+
+template<typename Traits>
+void test_reference_between_weak_passes(typename Traits::template object_pointer_type<GCObj> const& native)
+{
+	using Binding = v8pp::class_<GCObj, Traits>;
+	WeakPasses passes;
+	auto context = make_test_context();
+	auto* isolate = context.isolate();
+	v8::HandleScope scope(isolate);
+	v8::Global<v8::Object> witness;
+	Binding binding(isolate);
+	binding.template fast_property<&GCObj::get>("value");
+	{
+		v8::HandleScope wrapper_scope(isolate);
+		auto original = Binding::reference_external(isolate, native);
+		check("an indexed reference returns the original wrapper", Binding::reference_external(isolate, native) == original);
+		passes.watch(isolate, witness, original);
+	}
+	passes.reach_first_pass(isolate);
+	if constexpr (std::same_as<Traits, v8pp::shared_ptr_traits>)
+	{
+		std::shared_ptr<GCObj> other(std::make_shared<int>(), native.get());
+		check_ex<std::runtime_error>("replacement requires the same owner", [&] { Binding::reference_external(isolate, other); });
+	}
+	auto replacement = Binding::reference_external(isolate, native);
+	check("a collected reference can be replaced before the second pass", !passes.second && !replacement.IsEmpty());
+	force_gc(isolate);
+	check("the late second pass preserves the replacement", passes.second && Binding::find_object(isolate, native) == replacement);
+	check("the replacement still references the native object", Binding::unwrap_object(isolate, replacement) == native);
+	Binding::unreference_external(isolate, native);
 }
 
 void test_shared_reimport_between_weak_passes(bool initially_imported, bool fast = false)
@@ -608,6 +681,11 @@ void test_gc_stress()
 		check_const_property.template operator()<v8pp::shared_ptr_traits>();
 	}
 
+	{
+		GCObj item(42);
+		test_repeated_reference<v8pp::raw_ptr_traits>(&item);
+		test_repeated_reference<v8pp::shared_ptr_traits>(std::make_shared<GCObj>(42));
+	}
 	test_gc_stress_bulk<v8pp::raw_ptr_traits>();
 	test_gc_stress_bulk<v8pp::shared_ptr_traits>();
 
@@ -627,6 +705,11 @@ void test_gc_stress()
 	test_callback_cleanup_between_weak_passes(callback_cleanup::during_dispatch);
 	test_explicit_destruction_between_weak_passes<v8pp::raw_ptr_traits>();
 	test_explicit_destruction_between_weak_passes<v8pp::shared_ptr_traits>();
+	{
+		GCObj item(42);
+		test_reference_between_weak_passes<v8pp::raw_ptr_traits>(&item);
+		test_reference_between_weak_passes<v8pp::shared_ptr_traits>(std::make_shared<GCObj>(42));
+	}
 	test_shared_reimport_between_weak_passes(false);
 	test_shared_reimport_between_weak_passes(true);
 	test_shared_reimport_between_weak_passes(true, true);
